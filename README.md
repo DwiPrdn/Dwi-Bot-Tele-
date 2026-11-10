@@ -376,10 +376,10 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 | **Alpine Linux (latest)** | `apk` |  Fully Tested | Uses musl wheels; automatically sets up `audioop-lts` |
 | **Fedora 40+ / Rawhide** | `dnf` |  Fully Tested | Uses official Fedora Python 3.12/3.13+ packages |
 | **Arch Linux / Manjaro** | `pacman` |  Fully Tested | Rolling release with latest Python |
-| **openSUSE Tumbleweed/Leap**| `zypper` |  Fully Tested | Tested with Python 3.12 |
-| **Void Linux** | `xbps` |  Fully Tested | Tested with Python 3.12 |
-| **Android Termux** | `pkg` |  Fully Tested | Uses native clang & Termux python runtime |
-| **macOS** | `brew` |  Fully Tested | Requires Homebrew (`brew install python@3.12`) |
+| **openSUSE Tumbleweed/Leap**| `zypper` |  Not Tested | Try and tell |
+| **Void Linux** | `xbps` |  Not Tested | Try and tell |
+| **Android Termux** | `pkg` |  Not Tested | Try and tell |
+| **macOS** | `brew` |  Not Tested | Requires Homebrew |
 
 ---
 
