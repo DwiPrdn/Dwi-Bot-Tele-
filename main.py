@@ -1,8 +1,25 @@
+import faulthandler
+faulthandler.enable()
 import os, sys, asyncio, json, psutil, platform, subprocess, re, warnings, random, signal
 
-# Cegah Segmentation Fault (exit code 139) di Python 3.13+ akibat modul C cryptg lama
+# Cegah Segmentation Fault (exit code 139) di Python 3.13+ akibat modul C cryptg lama.
+# JANGAN blokir cryptg begitu saja: tanpa cryptg, enkripsi Telethon jalan di pure Python
+# dan upload mentok ~2-3MB/s. Jadi cryptg dites dulu di subprocess terpisah;
+# hanya jika crash / error baru diblokir.
 if sys.version_info >= (3, 13):
-    sys.modules['cryptg'] = None
+    _cryptg_ok = False
+    try:
+        _probe = subprocess.run(
+            [sys.executable, "-c",
+             "import cryptg, os; k=os.urandom(32); iv=os.urandom(32); d=os.urandom(1<<20); "
+             "e=cryptg.encrypt_ige(d,k,iv); assert cryptg.decrypt_ige(e,k,iv)==d"],
+            capture_output=True, timeout=20
+        )
+        _cryptg_ok = (_probe.returncode == 0)
+    except Exception:
+        _cryptg_ok = False
+    if not _cryptg_ok:
+        sys.modules['cryptg'] = None
 
 import socket, urllib.parse, base64, io, edge_tts, shutil, glob, time, hashlib
 from datetime import datetime
@@ -16,10 +33,19 @@ try:
     import audioop
 except ImportError:
     try:
-        import pyaudioop as audioop
+        import audioop_lts as audioop
         sys.modules['audioop'] = audioop
     except ImportError:
-        pass
+        try:
+            import pyaudioop as audioop
+            sys.modules['audioop'] = audioop
+        except ImportError:
+            import types
+            mock_audioop = types.ModuleType('audioop')
+            mock_audioop.error = Exception
+            mock_audioop.__file__ = '<mock_audioop>'
+            sys.modules['audioop'] = mock_audioop
+            sys.modules['pyaudioop'] = mock_audioop
 
 try:
     from shazamio import Shazam
@@ -30,7 +56,7 @@ except Exception:
 
 import logging
 from telethon import TelegramClient, events, Button
-from telethon.tl.types import ChannelParticipantsAdmins, ChatAdminRights, DocumentAttributeAudio, DocumentAttributeSticker
+from telethon.tl.types import ChannelParticipantsAdmins, ChatAdminRights, DocumentAttributeAudio, DocumentAttributeSticker, InputStickerSetEmpty
 from telethon.tl.functions.channels import EditBannedRequest, GetParticipantRequest
 from telethon.tl.types import ChatBannedRights
 import html
@@ -56,6 +82,7 @@ from mirror.link_resolvers import resolve_direct_url, is_mega_url
 from mirror.mega_dl import download_mega
 from logging.handlers import RotatingFileHandler
 from stickers.snatcher import StickerSnatcher, SNATCH_SESSIONS
+from stickers.quote import render_quote_bubble, render_multi_quote_bubble
 from racing.racing_service import RacingService
 from racing.renderer import render_racing_card
 from admins.moderation import register_moderation
@@ -67,16 +94,17 @@ for _stream in [sys.stdin, sys.stdout, sys.stderr]:
         except Exception:
             pass
 
-_user_site = os.path.expanduser('~/.local/lib/python3.12/site-packages')
+# Tambahkan user site-packages dinamis sesuai versi Python saat ini
+_py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+_user_site = os.path.expanduser(f'~/.local/lib/{_py_ver}/site-packages')
 if os.path.exists(_user_site) and _user_site not in sys.path:
-    sys.path.insert(0, _user_site)
-if '/home/whyuxxx/.local/lib/python3.12/site-packages' not in sys.path:
-    sys.path.insert(0, '/home/whyuxxx/.local/lib/python3.12/site-packages')
+    sys.path.append(_user_site)
 
 try:
     from prompt_toolkit import PromptSession
     from prompt_toolkit.patch_stdout import patch_stdout
-    from prompt_toolkit.formatted_text import HTML
+    from prompt_toolkit.formatted_text import HTML, ANSI
+    from prompt_toolkit.shortcuts import print_formatted_text
     from prompt_toolkit.styles import Style
     HAS_PROMPT_TOOLKIT = True
 except ImportError:
@@ -146,13 +174,24 @@ DB_VERIFY_PENDING = f"{DBBOT}db_chat/verify_pending.json"
 DB_CACHE_DOWNLOAD = f"{DBBOT}db_user/cache_download.json"
 DB_KNOWN_CHATS = f"{DBBOT}db_user/known_chats.json"
 DB_CHAT_SESSIONS = f"{DBBOT}db_user/chat_sessions.json"
+DB_GROUP_PERMS = f"{DBBOT}db_chat/group_permissions.json"
+bl_notified_users = set()
 relay_msg_map_u2o = {}  
 relay_msg_map_o2u = {}  
 
 LOG_DIR = f"{BASE_PATH}/dbbot/logs"
 os.makedirs(LOG_DIR, exist_ok=True)
 
-_console_handler = logging.StreamHandler(sys.stdout)
+class DynamicStdoutStream:
+    """Stream wrapper yang selalu merujuk ke sys.stdout aktif (agar kompatibel dengan patch_stdout prompt_toolkit)."""
+    def write(self, s):
+        return sys.stdout.write(s)
+    def flush(self):
+        return sys.stdout.flush()
+    def isatty(self):
+        return getattr(sys.stdout, 'isatty', lambda: False)()
+
+_console_handler = logging.StreamHandler(DynamicStdoutStream())
 _console_handler.setLevel(logging.ERROR)
 
 logging.basicConfig(
@@ -171,6 +210,12 @@ if not os.path.exists(DBBOT): os.makedirs(DBBOT)
 user_downloading = {}
 user_searches = {} 
 user_msc_queries = {}
+
+def get_yt_cookies_args():
+    cookie_file = f"{DBBOT}cookies/cookies.txt"
+    if os.path.exists(cookie_file) and os.path.getsize(cookie_file) > 0:
+        return ["--cookies", cookie_file]
+    return []
 
 app = TelegramClient(f"{DBBOT}session/bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
@@ -212,6 +257,243 @@ def save_chat_id(chat_id):
             with open(DB_FILE, "w") as f: json.dump(chats, f)
         except Exception as e:
             logger.error(f"save_chat_id gagal nulis '{DB_FILE}': {e}", exc_info=True)
+
+# --- [ GROUP PERMISSIONS HELPERS ] ---
+ALL_FEATURES = ["downloader", "mirror", "ai", "music", "racing", "quote", "asupan", "tools"]
+
+FEATURE_ICONS = {
+    "downloader": "📥",
+    "mirror": "🪞",
+    "ai": "🤖",
+    "music": "🎵",
+    "racing": "🏎️",
+    "quote": "💬",
+    "asupan": "🎁",
+    "tools": "🛠️",
+}
+
+FEATURE_ALIASES = {
+    "all": "all",
+    "semua": "all",
+    "bot": "all",
+    "downloader": "downloader",
+    "download": "downloader",
+    "dl": "downloader",
+    "mirror": "mirror",
+    "mir": "mirror",
+    "gofile": "mirror",
+    "ai": "ai",
+    "gemini": "ai",
+    "aigm": "ai",
+    "aigv": "ai",
+    "draw": "ai",
+    "music": "music",
+    "msc": "music",
+    "lagu": "music",
+    "racing": "racing",
+    "balap": "racing",
+    "f1": "racing",
+    "motogp": "racing",
+    "quote": "quote",
+    "qu": "quote",
+    "quotly": "quote",
+    "asupan": "asupan",
+    "tools": "tools",
+    "utility": "tools",
+    "util": "tools",
+}
+
+ON_STATES = {"on", "enable", "aktif", "true", "1"}
+OFF_STATES = {"off", "disable", "mati", "false", "0"}
+EXC_KEYWORDS = {"exc", "except", "kecuali"}
+
+def parse_perm_tokens(tokens: list) -> dict:
+    if not tokens or tokens[0] in ["help", "status", "info"]:
+        return {"action": "status"}
+
+    # Check for 'exc' / 'except' / 'kecuali'
+    exc_idx = -1
+    for i, t in enumerate(tokens):
+        if t in EXC_KEYWORDS:
+            exc_idx = i
+            break
+
+    if exc_idx != -1:
+        before = tokens[:exc_idx]
+        after = tokens[exc_idx + 1:]
+
+        if not after:
+            return {"error": "Format pengecualian salah. Tentukan fitur setelah 'exc'."}
+
+        base_state = True
+        if any(t in OFF_STATES for t in before):
+            base_state = False
+        elif any(t in ON_STATES for t in before):
+            base_state = True
+
+        has_state_in_after = any(t in ON_STATES or t in OFF_STATES for t in after)
+
+        exc_map = {}
+        if not has_state_in_after:
+            exc_state = not base_state
+            for t in after:
+                canon = FEATURE_ALIASES.get(t)
+                if canon and canon != "all":
+                    exc_map[canon] = exc_state
+                elif not canon:
+                    return {"error": f"Fitur '{t}' tidak dikenal."}
+        else:
+            curr_feats = []
+            for t in after:
+                if t in ON_STATES or t in OFF_STATES:
+                    st = (t in ON_STATES)
+                    if not curr_feats:
+                        return {"error": f"Status '{t}' tanpa fitur sebelumnya."}
+                    for f in curr_feats:
+                        exc_map[f] = st
+                    curr_feats = []
+                else:
+                    canon = FEATURE_ALIASES.get(t)
+                    if not canon or canon == "all":
+                        return {"error": f"Fitur '{t}' tidak dikenal."}
+                    curr_feats.append(canon)
+            if curr_feats:
+                for f in curr_feats:
+                    exc_map[f] = not base_state
+
+        return {
+            "action": "exc",
+            "base_state": base_state,
+            "exc_map": exc_map
+        }
+
+    # Kasus tanpa 'exc'
+    if len(tokens) == 1:
+        if tokens[0] in ON_STATES:
+            return {"action": "all", "state": True}
+        elif tokens[0] in OFF_STATES:
+            return {"action": "all", "state": False}
+        else:
+            return {"error": f"Argumen '{tokens[0]}' tidak valid."}
+
+    if len(tokens) == 2 and (tokens[0] in FEATURE_ALIASES and FEATURE_ALIASES[tokens[0]] == "all"):
+        if tokens[1] in ON_STATES:
+            return {"action": "all", "state": True}
+        elif tokens[1] in OFF_STATES:
+            return {"action": "all", "state": False}
+
+    if len(tokens) == 2 and (tokens[1] in FEATURE_ALIASES and FEATURE_ALIASES[tokens[1]] == "all"):
+        if tokens[0] in ON_STATES:
+            return {"action": "all", "state": True}
+        elif tokens[0] in OFF_STATES:
+            return {"action": "all", "state": False}
+
+    if tokens[0] in ON_STATES or tokens[0] in OFF_STATES:
+        st = (tokens[0] in ON_STATES)
+        feats = tokens[1:]
+        if not any(t in ON_STATES or t in OFF_STATES for t in feats):
+            feat_map = {}
+            for f in feats:
+                canon = FEATURE_ALIASES.get(f)
+                if not canon or canon == "all":
+                    return {"error": f"Fitur '{f}' tidak dikenal."}
+                feat_map[canon] = st
+            return {"action": "multi", "feat_map": feat_map}
+
+    feat_map = {}
+    curr_feats = []
+    for t in tokens:
+        if t in ON_STATES or t in OFF_STATES:
+            st = (t in ON_STATES)
+            if not curr_feats:
+                return {"error": f"Status '{t}' tanpa fitur sebelumnya."}
+            for f in curr_feats:
+                if f == "all":
+                    return {"action": "all", "state": st}
+                feat_map[f] = st
+            curr_feats = []
+        else:
+            canon = FEATURE_ALIASES.get(t)
+            if not canon:
+                return {"error": f"Fitur '{t}' tidak dikenal."}
+            curr_feats.append(canon)
+
+    if curr_feats:
+        return {"error": f"Fitur `{', '.join(curr_feats)}` belum ditentukan statusnya (on/off)."}
+
+    return {"action": "multi", "feat_map": feat_map}
+
+COMMAND_TO_FEATURE = {
+    # Downloader
+    "snatch": "downloader",
+    "kang": "downloader",
+    "yt": "downloader",
+    "tt": "downloader",
+    "tiktok": "downloader",
+    "ig": "downloader",
+    # Mirror
+    "mirror": "mirror",
+    # Music
+    "msc": "music",
+    "music": "music",
+    # AI
+    "aigm": "ai",
+    "aigv": "ai",
+    "draw": "ai",
+    "setstyle": "ai",
+    "statusai": "ai",
+    # Racing
+    "racing": "racing",
+    "f1": "racing",
+    "motogp": "racing",
+    # Quote
+    "qu": "quote",
+    "quote": "quote",
+    # Asupan
+    "asupan": "asupan",
+    "asupopt": "asupan",
+    # Tools
+    "ping": "tools",
+    "praytime": "tools",
+    "vidset": "tools",
+    "info": "tools",
+    "stats": "tools",
+}
+
+def load_group_perms() -> dict:
+    """Muat data perizinan grup. Menginisialisasi grup yang sudah ada saat pertama kali."""
+    perms = load_db(DB_GROUP_PERMS, default_type=dict)
+    if not perms:
+        saved = get_saved_chats()
+        for cid in saved:
+            if str(cid).startswith("-"):
+                perms[str(cid)] = {"enabled": True, "features": {}}
+        if perms:
+            save_db(DB_GROUP_PERMS, perms)
+    return perms
+
+def save_group_perms(perms: dict):
+    save_db(DB_GROUP_PERMS, perms)
+
+def check_group_permission(chat_id: int, feature: str = "all") -> Tuple[bool, str]:
+    """
+    Cek perizinan bot di grup.
+    Returns: (is_allowed: bool, reason: 'ok' | 'group_disabled' | 'feature_disabled')
+    """
+    perms = load_group_perms()
+    cid_str = str(chat_id)
+    group_cfg = perms.get(cid_str)
+
+    # Default jika grup belum disetujui owner: NONAKTIF (harus hubungi owner)
+    if not group_cfg or not group_cfg.get("enabled", False):
+        return False, "group_disabled"
+
+    if feature and feature != "all":
+        ft_cfg = group_cfg.get("features", {})
+        if ft_cfg.get(feature, True) is False:
+            return False, "feature_disabled"
+
+    return True, "ok"
 
 # --- [ FORMAT CLEANER & HELPERS ] ---
 def clean_ai_text(text):
@@ -306,32 +588,154 @@ def progress_upload(current, total, msg, start_time, action="📤 Uploading to T
         loop = asyncio.get_event_loop()
     loop.create_task(_safe_edit())
     
-def markdown_to_html(text):
-    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
-    text = re.sub(r'(?<!\*)\*(?!\*)', '', text)
+def balance_html_tags(text: str) -> str:
+    """Tutup otomatis semua tag Telegram HTML yang belum tertutup agar tidak error saat dikirim."""
+    TAG_REGEX = re.compile(r'<(/?)([a-zA-Z0-9_-]+)(?:\s+[^>]*)?>')
+    stack = []
+    pos = 0
+    while True:
+        m = TAG_REGEX.search(text, pos)
+        if not m:
+            break
+        is_closing = bool(m.group(1))
+        tag_name = m.group(2).lower()
+        if not is_closing:
+            stack.append(tag_name)
+        else:
+            if stack and stack[-1] == tag_name:
+                stack.pop()
+            elif tag_name in stack:
+                while stack and stack[-1] != tag_name:
+                    stack.pop()
+                if stack:
+                    stack.pop()
+        pos = m.end()
+    for tag_name in reversed(stack):
+        text += f'</{tag_name}>'
     return text
+
+
+def format_ai_response_to_html(text: str) -> str:
+    """
+    Format output Gemini AI ke Telegram HTML yang aman dan kaya format.
+    Mendukung output HTML native (misal tag blockquote, pre, code, b, i)
+    maupun sintaks Markdown standar (bold, italic, strike, quote, code blocks, links),
+    serta menyeimbangkan tag agar tidak error saat dikirim ke Telegram.
+    """
+    if not text:
+        return ""
+
+    placeholders = {}
+    counter = 0
+
+    # 1. Proteksi dan format blok kode (```lang\n...```)
+    def code_block_sub(match):
+        nonlocal counter
+        lang = match.group(1) or ""
+        code = match.group(2)
+        escaped_code = html.escape(code)
+        counter += 1
+        key = f"__HTML_PH_{counter}__"
+        if lang:
+            placeholders[key] = f'<pre><code class="language-{lang}">{escaped_code}</code></pre>'
+        else:
+            placeholders[key] = f'<pre>{escaped_code}</pre>'
+        return key
+
+    text = re.sub(r'```([a-zA-Z0-9_+-]*)\n?(.*?)```', code_block_sub, text, flags=re.DOTALL)
+
+    # 2. Proteksi dan format inline code (`code`)
+    def inline_code_sub(match):
+        nonlocal counter
+        code = match.group(1)
+        escaped_code = html.escape(code)
+        counter += 1
+        key = f"__HTML_PH_{counter}__"
+        placeholders[key] = f'<code>{escaped_code}</code>'
+        return key
+
+    text = re.sub(r'`([^`\n]+)`', inline_code_sub, text)
+
+    # 3. Format blockquote Markdown (> teks) menjadi <blockquote expandable>...</blockquote>
+    def blockquote_sub(match):
+        nonlocal counter
+        lines = match.group(0).strip().split('\n')
+        cleaned_lines = [re.sub(r'^\s*>\s?', '', l) for l in lines]
+        content = '\n'.join(cleaned_lines)
+        counter += 1
+        key = f"__HTML_PH_{counter}__"
+        placeholders[key] = f'<blockquote expandable>{format_ai_response_to_html(content)}</blockquote>'
+        return key
+
+    text = re.sub(r'(?:^|\n)(?:>[ \t]?[^\n]*(?:\n[ \t]*>[ \t]?[^\n]*)*)', blockquote_sub, text)
+
+    # 4. Proteksi tag HTML Telegram yang sudah valid
+    VALID_TAG_PATTERN = re.compile(
+        r'(</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler)(?:\s+expandable)?\s*>|<a\s+href=[\"\'][^\"\']+[\"\']\s*>|</a>)',
+        re.IGNORECASE
+    )
+
+    def tag_protect(match):
+        nonlocal counter
+        tag = match.group(1)
+        counter += 1
+        key = f"__HTML_PH_{counter}__"
+        placeholders[key] = tag
+        return key
+
+    text = VALID_TAG_PATTERN.sub(tag_protect, text)
+
+    # 5. Escape karakter raw HTML yang tersisa
+    text = html.escape(text, quote=False)
+
+    # 6. Konversi sintaks Markdown lainnya
+    text = re.sub(r'(?m)^#{1,6}\s+(.+)$', r'<b>\1</b>', text)
+    text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
+    text = re.sub(r'~~(.+?)~~', r'<s>\1</s>', text)
+    text = re.sub(r'(?<!\*)\*([^\*\n]+)\*(?!\*)', r'<i>\1</i>', text)
+    text = re.sub(r'(?<!\w)_([^_\n]+)_(?!\w)', r'<i>\1</i>', text)
+    text = re.sub(r'\[([^\]]+)\]\((https?://[^\s\)]+)\)', r'<a href="\2">\1</a>', text)
+    text = re.sub(r'(?m)^[\*\-]\s+', '• ', text)
+
+    # 7. Kembalikan semua placeholder
+    for _ in range(3):
+        for k, v in list(placeholders.items()):
+            if k in text:
+                text = text.replace(k, v)
+
+    # 8. Seimbangkan tag HTML yang belum tertutup
+    return balance_html_tags(text.strip())
+
+
+def markdown_to_html(text):
+    """Backward-compatible wrapper menggunakan format_ai_response_to_html."""
+    return format_ai_response_to_html(text)
+
 
 TELEGRAM_MSG_LIMIT = 3800
 
 
 def split_html_message(text, limit=TELEGRAM_MSG_LIMIT):
-    """Pecah teks HTML (hasil markdown_to_html) jadi beberapa bagian yang
-    masing-masing muat di limit karakter Telegram. Tag <b>...</b> yang terpotong
-    otomatis ditutup dan dibuka kembali di pesan lanjutan."""
+    """Pecah teks HTML jadi beberapa bagian yang masing-masing muat di limit karakter Telegram.
+    Tag HTML yang terpotong otomatis ditutup di akhir chunk dan dibuka kembali di chunk lanjutan."""
     if len(text) <= limit:
         return [text]
 
     chunks = []
     remaining = text
-    carry_open = False
+    TAG_REGEX = re.compile(r'<(/?)([a-zA-Z0-9_-]+)(?:\s+[^>]*)?>')
+    carried_tags = []
 
     while remaining:
-        prefix = '<b>' if carry_open else ''
-        budget = limit - len(prefix) - len('</b>')
+        prefix = ''.join(f'<{t}>' for t in carried_tags)
+        suffix = ''.join(f'</{t}>' for t in reversed(carried_tags))
+        budget = limit - len(prefix) - len(suffix)
+        if budget <= 100:
+            budget = limit // 2
 
         if len(remaining) <= budget:
             piece = remaining
-            remaining = ""
+            remaining = ''
         else:
             cut = budget
             for sep in ('\n\n', '\n', '. ', ' '):
@@ -342,18 +746,31 @@ def split_html_message(text, limit=TELEGRAM_MSG_LIMIT):
             piece = remaining[:cut]
             remaining = remaining[cut:]
 
-        opens = len(re.findall(r'<b>', piece))
-        closes = len(re.findall(r'</b>', piece))
-        net_open = opens - closes + (1 if carry_open else 0)
+        current_piece = prefix + piece
+        stack = []
+        pos = 0
+        while True:
+            m = TAG_REGEX.search(current_piece, pos)
+            if not m:
+                break
+            is_closing = bool(m.group(1))
+            tag_name = m.group(2).lower()
+            if not is_closing:
+                stack.append(tag_name)
+            else:
+                if stack and stack[-1] == tag_name:
+                    stack.pop()
+                elif tag_name in stack:
+                    while stack and stack[-1] != tag_name:
+                        stack.pop()
+                    if stack:
+                        stack.pop()
+            pos = m.end()
 
-        chunk = prefix + piece
-        if net_open > 0:
-            chunk += '</b>' * net_open
-            carry_open = True
-        else:
-            carry_open = False
-
-        chunks.append(chunk)
+        for t in reversed(stack):
+            current_piece += f'</{t}>'
+        carried_tags = stack
+        chunks.append(current_piece)
 
     return chunks
 
@@ -602,14 +1019,44 @@ async def get_image_b64(event, status_msg=None):
         return None, None, None    
                  
 #--- [ UI COMPONENTS ] ---
-def get_main_menu():
+def is_owner_or_su(user_id):
+    if not user_id:
+        return False
+    try:
+        uid = int(user_id)
+    except (ValueError, TypeError):
+        return False
+    if uid == OWNER_ID:
+        return True
+    special_users = load_db(DB_SPECIAL, default_type=list)
+    return uid in special_users
+
+def get_start_menu():
     return [
-        [Button.inline("🛠️ Fitur AI", data=b"help_ai"), Button.inline("📥 Downloader & Tools", data=b"help_dl")],
-        [Button.inline("🏎️ Racing Hub", data=b"help_racing"), Button.inline("📊 System Info", data=b"sys_info")]
+        [Button.inline("📖 Daftar Command (/help)", data=b"help_full")]
     ]
 
+def get_main_menu():
+    return get_start_menu()
+
+def get_help_menu(user_id=None):
+    menu = [
+        [Button.inline("📥 Downloader & Media", data=b"help_dl"), Button.inline("🎵 Musik & Audio", data=b"help_msc")],
+        [Button.inline("🤖 Fitur AI", data=b"help_ai"), Button.inline("🛠️ Tools & Utilitas", data=b"help_tools")],
+        [Button.inline("🏎️ Racing Hub (WIP)", data=b"help_racing"), Button.inline("💬 Quote Sticker (WIP)", data=b"help_quote")],
+        [Button.inline("🔞 Asupan (WIP)", data=b"help_asupan"), Button.inline("🛡️ Grup & Moderasi (WIP)", data=b"help_grup")],
+        [Button.inline("💬 Chat Owner", data=b"help_owner"), Button.inline("📊 System Info", data=b"sys_info")]
+    ]
+    if is_owner_or_su(user_id):
+        menu.append([Button.inline("👑 Khusus Owner & SU", data=b"help_admin")])
+    menu.append([Button.inline("⬅️ Menu Utama", data=b"back_to_main")])
+    return menu
+
 def get_back_button():
-    return [[Button.inline("⬅️ Kembali ke Menu", data=b"back_to_main")]]
+    return [[Button.inline("⬅️ Kembali ke /help", data=b"help_full")]]
+
+def get_back_to_help_button():
+    return [[Button.inline("⬅️ Kembali ke /help", data=b"help_full")]]
 
 # --- [ CORE PERSONA ] ---
 CORE_PERSONA = (
@@ -809,7 +1256,7 @@ Tugas utamamu adalah memberikan jawaban yang bermanfaat dengan mengikuti aturan 
         except: continue
     yield "❌ *Gemini Error:* Semua Key bermasalah atau limit."
 
-# --- [ MIDDLEWARE: PENCATAT OTOMATIS & BLACKLIST ] ---
+# --- [ MIDDLEWARE: PENCATAT OTOMATIS, BLACKLIST & GROUP PERMISSIONS ] ---
 @app.on(events.NewMessage())
 async def general_middleware(event):
     if event.is_group or event.is_private:
@@ -818,34 +1265,108 @@ async def general_middleware(event):
             SAVED_CHATS_CACHE = set(get_saved_chats())
             SAVED_CHATS_CACHE.add(event.chat_id)
             await asyncio.to_thread(save_db, DB_FILE, list(SAVED_CHATS_CACHE))
-            
+
     if not event.sender:
         return
-        
-    text = event.raw_text or "[Media/Lainnya]"
+
+    text = event.raw_text or ""
     uid = event.sender_id
     name = getattr(event.sender, 'first_name', 'Unknown') or "Unknown"
 
-    if text.startswith(('/', '.', '!')):
-        cmd = text.split()[0].lower()
-        if cmd in ["/start", "/help", "/aigm", "/msc", "/draw", "/vidset", "/ping", "/setstyle", "/statusai", "/aigv",
-                   ".start", ".help", ".aigm", ".msc", ".draw", ".vidset", ".ping", ".setstyle", ".statusai", ".aigv"]:
-            logger.info(f"👤 [{name} | {uid}] ➡️ {text[:50]}")
-            
-            bl_users = load_db(DB_BLACKLIST, default_type=list)
-            if uid in bl_users:
+    special_users = load_db(DB_SPECIAL, default_type=list)
+    is_owner = (uid == OWNER_ID)
+    is_special = (uid in special_users)
+
+    # 1. CEK BLACKLIST
+    bl_users = load_db(DB_BLACKLIST, default_type=list)
+    if uid in bl_users:
+        # User sedang di-blacklist!
+        is_cmd = bool(re.match(r'^[/.!][a-zA-Z0-9_]+', text.strip()))
+        has_url = bool(re.search(r'https?://[^\s]+', text))
+
+        # Jika user menggunakan downloader (kirim link), bot reply nothing / silent
+        if has_url:
+            raise events.StopPropagation
+
+        # Jika user menjalankan perintah bot (all command):
+        if is_cmd:
+            # Peringatan hanya ditampilkan 1 kali agar tidak spamming
+            if uid not in bl_notified_users:
+                bl_notified_users.add(uid)
                 try:
                     await event.reply(
-                        "🚫 **LU DI-BAN!** 🚫\n\n"
-                        "Akses lu diblokir karena melanggar aturan. "
-                        "Kalau lu ngerasa nggak salah, silakan hubungi owner buat banding:\n\n"
-                        f"👤 **Owner:** [Klik di sini](tg://user?id={OWNER_ID})", 
+                        "🚫 **AKSES DIBLOKIR (BLACKLIST)**\n"
+                        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        "Akun Anda telah dimasukkan ke dalam daftar hitam (blacklist) bot karena melanggar aturan.\n\n"
+                        "Silakan hubungi Owner bot untuk pengajuan banding (unblacklist):\n"
+                        f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
                         parse_mode='md'
                     )
-                except: pass
-                raise events.StopPropagation
+                except Exception:
+                    pass
+        raise events.StopPropagation
+
+    # 2. CEK PERIZINAN GRUP (GROUP PERMISSIONS)
+    # Owner & Super User bebas dari batasan izin grup
+    if event.is_group and not (is_owner or is_special):
+        m_cmd = re.match(r'^[/.!]([a-zA-Z0-9_]+)', text.strip())
+        cmd_root = m_cmd.group(1).lower() if m_cmd else ""
+        has_url = bool(re.search(r'https?://[^\s]+', text))
+
+        target_feature = COMMAND_TO_FEATURE.get(cmd_root, "all") if cmd_root else "all"
+        allowed, reason = check_group_permission(event.chat_id, target_feature)
+
+        if not allowed:
+            if reason == "group_disabled":
+                # Jika seluruh bot belum diizinkan di grup ini
+                if cmd_root:
+                    try:
+                        await event.reply(
+                            "⚠️ **AKSES GRUP BELUM DIIZINKAN**\n"
+                            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"Grup ini belum memiliki izin dari Owner untuk menggunakan bot **@{BOT_USERNAME}**.\n\n"
+                            "Silakan hubungi Owner bot untuk meminta perizinan penggunaan:\n"
+                            f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                            parse_mode='md'
+                        )
+                    except Exception:
+                        pass
+                    raise events.StopPropagation
+                elif has_url:
+                    # Link media di grup yang belum disetujui, abaikan secara diam-diam
+                    raise events.StopPropagation
+
+            elif reason == "feature_disabled":
+                # Fitur spesifik ini dimatikan di grup ini
+                feature_name = target_feature if target_feature != "all" else "Fitur ini"
+                if cmd_root:
+                    try:
+                        await event.reply(
+                            "⚠️ **FITUR DINONAKTIFKAN**\n"
+                            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"Fitur **{feature_name.upper()}** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
+                            "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
+                            f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                            parse_mode='md'
+                        )
+                    except Exception:
+                        pass
+                    raise events.StopPropagation
+                elif has_url:
+                    raise events.StopPropagation
+
+    # Logging perintah aktif
+    if text.startswith(('/', '.', '!')):
+        logger.info(f"👤 [{name} | {uid}] ➡️ {text[:50]}")
 
 # --- [ HANDLERS - COMMANDS UMUM ] ---
+def get_help_text():
+    return (
+        "📖 <b>Pusat Bantuan & Perintah Bot</b> (@Plendes_bot)\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Silakan pilih kategori fitur di bawah ini buat melihat daftar command lengkap dan panduan penggunaannya:\n"
+    )
+
 @app.on(events.NewMessage(pattern=re.compile(r'^[/!]start(?:@\w+)?(?:\s+(.*))?', re.I)))
 async def cmd_start(event):
     payload = event.pattern_match.group(1)
@@ -854,71 +1375,21 @@ async def cmd_start(event):
             return
 
     sender = await event.get_sender()
-    first_name = getattr(sender, 'first_name', 'Bro')
-    await event.reply(
-        f"👋 <b>Halo, {first_name}!</b>\n\n"
-        "Gue adalah <b>Alya dan Gavin</b>, bot asisten serbaguna (Downloader, AI Chat, Musik, & Racing Hub).\n"
-        "Ketik <b>/help</b> untuk melihat panduan lengkap seluruh perintah & fungsinya!\n\n"
-        "Pilih menu di bawah buat navigasi cepat:",
-        buttons=get_main_menu(), parse_mode='html'
+    first_name = getattr(sender, 'first_name', 'Bro') or 'Bro'
+
+    start_text = (
+        f"👋 <b>Halo, {html.escape(first_name)}!</b>\n\n"
+        "Kenalin, gue <b>Plendes Bot</b>. Bot santai yang bisa nemenin dan bantu-bantu kebutuhan harian lo di Telegram — mulai dari download video medsos, cari & dengerin musik, ngobrol bareng AI, sampai beberapa tools lainnya.\n\n"
+        "Ketik <b>/help</b> atau klik tombol di bawah buat lihat daftar perintah lengkap yang bisa lo pake ya!"
     )
+    await event.reply(start_text, buttons=get_main_menu(), parse_mode='html')
 
 @app.on(events.NewMessage(pattern=re.compile(r'^[/!]help(?:@\w+)?(?:\s+(.*))?', re.I)))
 async def cmd_help(event):
     """
     Panduan lengkap seluruh perintah & fungsi bot @Plendes_bot.
     """
-    help_text = (
-        "📖 <b>PANDUAN LENGKAP PERINTAH BOT</b> (@Plendes_bot)\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "📥 <b>MEDIA DOWNLOADER (Otomatis & Manual)</b>\n"
-        "• <b>Auto-Download:</b> Cukup paste/kirim tautan media langsung ke chat atau grup:\n"
-        "  - <b>TikTok</b> (Video tanpa watermark, musik, slide foto)\n"
-        "  - <b>Instagram</b> (Reel, postingan foto/carousel, & story)\n"
-        "  - <b>YouTube</b> (Video reguler & Shorts)\n"
-        "  - <b>Facebook</b> (Video, reels, & postingan foto)\n"
-        "  - <b>Threads</b> (Video & multi-foto)\n"
-        "  - <b>Twitter / X</b> (Video & gambar HD)\n"
-        "  - <b>Pinterest</b> (Video, GIF, & foto)\n"
-        "  - <b>SoundCloud & Spotify</b> (Lagu & audio HQ)\n"
-        "  - <b>CapCut, Bluesky, Pixiv, & Reddit</b>\n"
-        "• <code>/snatch</code> atau <code>/kang</code> (atau reply media): Paksa download & ekstrak file media dari link/balasan.\n\n"
-        "🎵 <b>MUSIK & AUDIO</b>\n"
-        "• <code>/msc &lt;judul lagu&gt;</code>: Cari lagu di YouTube, Spotify, atau SoundCloud dengan menu pilihan platform.\n"
-        "• <code>/msc &lt;link&gt;</code>: Langsung unduh audio FLAC/MP3 kualitas tinggi dari link Spotify, YouTube, atau SoundCloud.\n"
-        "• <b>Deteksi Musik:</b> Balas (reply) pesan video/audio/voice dengan <code>/msc</code> untuk identifikasi lagu otomatis (Shazam & AI).\n\n"
-        "🤖 <b>ARTIFICIAL INTELLIGENCE (AI)</b>\n"
-        "• <code>/aigm &lt;pertanyaan&gt;</code>: Tanya Gemini AI (mendukung chat teks panjang dan analisis foto/video/dokumen).\n"
-        "• <code>/aigv &lt;pertanyaan&gt;</code>: Tanya Gavin AI persona.\n"
-        "• <code>/statusai</code>: Cek persona/style obrolan AI yang sedang aktif untukmu.\n"
-        "• <code>/setstyle &lt;style&gt;</code>: Kustomisasi gaya bicara AI (contoh: santai, wibu, tsundere, sarkas, formal, dll).\n"
-        "• <code>/draw &lt;prompt&gt;</code>: Generate gambar AI berdasarkan deskripsi teks prompt.\n"
-        "• <code>/vidset</code>: Pengaturan format video downloader (misal: kirim sebagai dokumen vs streaming video).\n\n"
-        "🏎️ <b>RACING HUB (FORMULA 1 & MOTOGP)</b>\n"
-        "• <code>/racing</code>: Buka menu interaktif siaran racing (F1 & MotoGP).\n"
-        "• <code>/f1 [drivers|constructors|race|sprint|quali|practice]</code>: Klasemen & hasil siaran resmi Formula 1 dengan grafik broadcast timing tower.\n"
-        "• <code>/motogp [riders|race|sprint|quali|practice]</code>: Klasemen & hasil siaran resmi MotoGP dengan timing tower visual broadcast.\n\n"
-        "🔞 <b>HIBURAN & ASUPAN</b>\n"
-        "• <code>/asupan</code>: Kirim video asupan acak dari pool.\n"
-        "• <code>/asupopt</code>: Menu opsi dan pengaturan kategori video asupan.\n\n"
-        "🛠️ <b>UTILITAS & INFORMASI</b>\n"
-        "• <code>/chatowner</code>: Mulai obrolan dengan Owner bot (pesan & media diteruskan setelah disetujui Owner).\n"
-        "• <code>/stopchat</code>: Batalkan atau hentikan sesi obrolan aktif dengan Owner.\n"
-        "• <code>/praytime [kota]</code>: Jadwal sholat harian lengkap dan hitung mundur waktu sholat berikutnya.\n"
-        "• <code>/info</code>: Tampilkan informasi detail akun Telegram kamu (ID, Nama, Username).\n"
-        "• <code>/ping</code>: Cek status latensi dan konektivitas bot.\n"
-        "• <code>/stats</code>: Statistik bot dan basis data pengguna.\n"
-        "• <code>/changelog</code>: Riwayat catatan pembaruan dan fitur terbaru bot.\n\n"
-        "🛡️ <b>MODERASI & GRUP (Khusus Admin)</b>\n"
-        "• <code>/ban</code> & <code>/unban</code>: Banned atau buka banned anggota grup.\n"
-        "• <code>/kick</code>: Kick anggota dari grup.\n"
-        "• <code>/mute</code> & <code>/unmute</code>: Mute atau unmute anggota grup.\n"
-        "• <code>/setwelcome</code>: Atur pesan sambutan otomatis member baru.\n"
-        "• <code>/filter</code> & <code>/notes</code>: Kelola filter kata kunci dan catatan grup.\n"
-        "• <code>/setverify</code>: Konfigurasi verifikasi anti-bot untuk anggota baru grup.\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "💡 <i>Tip: Kamu juga bisa reply pesan/media dengan perintah terkait untuk memprosesnya secara langsung!</i>"
-    )
+    await event.reply(get_help_text(), buttons=get_help_menu(event.sender_id), parse_mode='html')
 # --- [ FITUR CHAT DENGAN OWNER (/chatowner, /stopchat) ] ---
 
 @app.on(events.NewMessage(pattern=re.compile(r'^[/!](chatowner|askowner|tanyaowner|contactowner)(?:@\w+)?$', re.I)))
@@ -1227,10 +1698,6 @@ async def chatowner_mirror_relay(event):
 
 @app.on(events.NewMessage(pattern=re.compile(r'^[/!]ping(?:@\w+)?', re.I)))
 async def cmd_ping(event):
-    special_users = load_db(DB_SPECIAL, default_type=list)
-    if event.sender_id != OWNER_ID and event.sender_id not in special_users:
-        return await event.reply("⛔ Akses ditolak! Cuma Owner/SpecUser yg bisa make.")
-        
     start_time = datetime.now()
     msg = await event.reply("🏓 `Pinging...`", parse_mode='md')
     ping_time = (datetime.now() - start_time).microseconds / 1000
@@ -1399,6 +1866,7 @@ async def manage_users(event):
         if target_id not in bl_users:
             bl_users.append(target_id)
             save_db(DB_BLACKLIST, bl_users)
+            bl_notified_users.discard(target_id)
             await event.reply(f"🚫 User <code>{target_id}</code> dimasukkan ke Blacklist!", parse_mode='html')
         else: await event.reply("Sudah di-blacklist.")
             
@@ -1406,8 +1874,313 @@ async def manage_users(event):
         if target_id in bl_users:
             bl_users.remove(target_id)
             save_db(DB_BLACKLIST, bl_users)
+            bl_notified_users.discard(target_id)
             await event.reply(f"✅ User <code>{target_id}</code> dihapus dari Blacklist.", parse_mode='html')
         else: await event.reply("User tidak ada di daftar Blacklist.")
+
+# --- [ GROUP PERMISSIONS: /perm & /permlist ] ---
+@app.on(events.NewMessage(pattern=re.compile(r"^[/!](perm|permlist)(?:@\w+)?(?:\s+(.*))?$", re.I)))
+async def cmd_perm(event):
+    uid = event.sender_id
+    special_users = load_db(DB_SPECIAL, default_type=list)
+    is_owner = (uid == OWNER_ID)
+    is_special = (uid in special_users)
+
+    if not (is_owner or is_special):
+        return await event.reply("⛔ Cuma Owner/Super User yang bisa mengatur perizinan bot!")
+
+    cmd_matched = (event.pattern_match.group(1) or "perm").lower()
+    raw_args = (event.pattern_match.group(2) or "").strip()
+
+    if cmd_matched == "permlist":
+        raw_args = f"list {raw_args}".strip()
+
+    tokens = [t.strip("<>[] \t") for t in raw_args.split() if t.strip("<>[] \t")]
+
+    perms = load_group_perms()
+
+    # 1. Jika argumen adalah 'list': Tampilkan daftar status grup
+    if tokens and tokens[0].lower() == "list":
+        if not perms:
+            return await event.reply("Belum ada grup yang tersimpan di sistem perizinan.")
+        lines = [
+            "📋 **DAFTAR PERIZINAN GRUP**",
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        ]
+        for i, (cid_str, data) in enumerate(perms.items(), 1):
+            enabled = data.get("enabled", False)
+            status_emoji = "🟢" if enabled else "🔴"
+            g_name = known_chats.get(cid_str, {}).get("name") or cid_str
+            lines.append(f"{i}. {status_emoji} **{g_name}** (`{cid_str}`)")
+            fts = data.get("features", {})
+            disabled_fts = [k for k, v in fts.items() if v is False]
+            if disabled_fts:
+                lines.append(f"   └ 🚫 Off: `{', '.join(disabled_fts)}`")
+        lines.append("\n💡 *Gunakan `/perm <id_grup> <fitur/all> <on/off>` untuk mengubah izin.*")
+        return await event.reply("\n".join(lines), parse_mode='md')
+
+    # 2. Tentukan target_chat_id
+    target_chat_id = None
+    if tokens and (tokens[0].startswith("-") or tokens[0].isdigit()):
+        try:
+            target_chat_id = int(tokens[0])
+            tokens = tokens[1:]
+        except ValueError:
+            target_chat_id = None
+
+    if not target_chat_id:
+        if event.is_group:
+            target_chat_id = event.chat_id
+        else:
+            return await event.reply(
+                "⚙️ **PENGGUNAAN PERINTAH /perm**\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                "• **Perizinan Massal / Pengecualian:**\n"
+                "  - `/perm on exc <downloader> <asupan> off`\n"
+                "  - `/perm off exc <ai> <tools> on`\n"
+                "  - `/perm <downloader> off <asupan> on`\n"
+                "  - `/perm <ai> <tools> on`\n\n"
+                "• **Perizinan Standar:**\n"
+                "  - `/perm` : Cek status perizinan grup ini\n"
+                "  - `/perm on` / `/perm all on` : Buka akses bot di grup ini\n"
+                "  - `/perm off` / `/perm all off` : Kunci akses bot di grup ini\n"
+                "  - `/perm <fitur> <on/off>` : Atur status 1 fitur\n\n"
+                "• **Dari Chat Pribadi (PM):**\n"
+                "  - Awali perintah dengan ID grup, contoh:\n"
+                "    `/perm <id_grup> on exc <downloader> off`\n"
+                "  - `/permlist` : Lihat status perizinan semua grup\n\n"
+                "📋 **Pilihan Fitur:** `all`, `downloader`, `mirror`, `ai`, `music`, `racing`, `quote`, `asupan`, `tools`",
+                parse_mode='md'
+            )
+
+    cid_str = str(target_chat_id)
+    group_cfg = perms.get(cid_str, {"enabled": False, "features": {}})
+
+    # Ambil nama grup
+    chat_name = known_chats.get(cid_str, {}).get("name")
+    if not chat_name:
+        try:
+            ch_ent = await app.get_entity(target_chat_id)
+            chat_name = getattr(ch_ent, 'title', str(target_chat_id))
+        except Exception:
+            chat_name = str(target_chat_id)
+
+    # 3. Parsing token dengan helper parse_perm_tokens
+    tokens_lower = [t.lower() for t in tokens]
+    parsed = parse_perm_tokens(tokens_lower)
+
+    if "error" in parsed:
+        return await event.reply(
+            f"⚠️ {parsed['error']}\n\n"
+            "💡 **Contoh Format:**\n"
+            "• `/perm on exc <downloader> <asupan> off`\n"
+            "• `/perm off exc <ai> <tools> on`\n"
+            "• `/perm <downloader> off <asupan> on`\n"
+            "• `/perm <ai> <tools> on`\n"
+            "• `/perm on` / `/perm off`",
+            parse_mode='md'
+        )
+
+    action = parsed.get("action")
+
+    # 4. Status grup saat ini
+    if action == "status":
+        is_active = group_cfg.get("enabled", False)
+        fts = group_cfg.get("features", {})
+        status_bot = "🟢 **AKTIF (DIIZINKAN)**" if is_active else "🔴 **NONAKTIF (TERKUNCI)**"
+
+        feature_lines = []
+        for ft in ALL_FEATURES:
+            icon = FEATURE_ICONS.get(ft, "🔹")
+            st_text = "✅ ON" if fts.get(ft, True) else "❌ OFF"
+            feature_lines.append(f"• {icon} **{ft.capitalize()}:** {st_text}")
+        status_fts_str = "\n".join(feature_lines)
+
+        status_text = (
+            "🛡️ **STATUS PERIZINAN GRUP**\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• **Grup:** {chat_name}\n"
+            f"• **ID Grup:** `{target_chat_id}`\n"
+            f"• **Akses Bot:** {status_bot}\n\n"
+            "📋 **Status Per Fitur:**\n"
+            f"{status_fts_str}\n\n"
+            "⚙️ **Contoh Pengaturan:**\n"
+            "• `/perm on exc <downloader> <mirror> off`\n"
+            "• `/perm off exc <ai> <tools> on`\n"
+            "• `/perm <mirror> off <asupan> on`\n"
+            "• `/perm <ai> <tools> on`\n"
+            "• `/perm on` / `/perm off`"
+        )
+        return await event.reply(status_text, parse_mode='md')
+
+    if cid_str not in perms:
+        perms[cid_str] = {"enabled": True, "features": {}}
+
+    # 5. Aksi: all
+    if action == "all":
+        new_state = parsed["state"]
+        perms[cid_str]["enabled"] = new_state
+        if new_state:
+            perms[cid_str]["features"] = {}
+        save_group_perms(perms)
+
+        status_icon = "🟢 **AKTIF (ON)**" if new_state else "🔴 **NONAKTIF (OFF)**"
+        desc_str = (
+            "Seluruh fitur bot dapat digunakan di grup ini." if new_state else
+            "Seluruh fitur bot dikunci untuk grup ini (harus kontak Owner)."
+        )
+        return await event.reply(
+            "✅ **PERIZINAN GRUP DIPERBARUI**\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• **Grup:** {chat_name} (`{target_chat_id}`)\n"
+            f"• **Target:** `SEMUA FITUR (ALL)`\n"
+            f"• **Status:** {status_icon}\n\n"
+            f"ℹ️ {desc_str}",
+            parse_mode='md'
+        )
+
+    # 6. Aksi: exc (Pengecualian)
+    if action == "exc":
+        base_state = parsed["base_state"]
+        exc_map = parsed["exc_map"]
+
+        perms[cid_str]["enabled"] = True
+        if base_state:
+            perms[cid_str]["features"] = {}
+            for ft, st in exc_map.items():
+                perms[cid_str]["features"][ft] = st
+        else:
+            perms[cid_str]["features"] = {f: False for f in ALL_FEATURES}
+            for ft, st in exc_map.items():
+                perms[cid_str]["features"][ft] = st
+
+        save_group_perms(perms)
+
+        lines = [
+            "✅ **PERIZINAN GRUP DIPERBARUI**",
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+            f"• **Grup:** {chat_name} (`{target_chat_id}`)",
+            f"• **Mode:** Base `{'ON (AKTIF)' if base_state else 'OFF (NONAKTIF)'}` dengan Pengecualian:\n",
+            "📋 **Daftar Pengecualian:**"
+        ]
+        for ft, st in exc_map.items():
+            st_icon = "🟢 ON" if st else "🔴 OFF"
+            icon = FEATURE_ICONS.get(ft, "🔹")
+            lines.append(f"  └ {icon} **{ft.capitalize()}:** {st_icon}")
+
+        lines.append(f"\nℹ️ *Fitur lainnya default ke {'ON (Aktif)' if base_state else 'OFF (Nonaktif)'}.*")
+        return await event.reply("\n".join(lines), parse_mode='md')
+
+    # 7. Aksi: multi (Fitur Jamak / Berantai)
+    if action == "multi":
+        feat_map = parsed["feat_map"]
+        perms[cid_str]["enabled"] = True
+        if "features" not in perms[cid_str]:
+            perms[cid_str]["features"] = {}
+
+        for ft, st in feat_map.items():
+            perms[cid_str]["features"][ft] = st
+
+        save_group_perms(perms)
+
+        if len(feat_map) == 1:
+            ft, st = next(iter(feat_map.items()))
+            status_icon = "🟢 **AKTIF (ON)**" if st else "🔴 **NONAKTIF (OFF)**"
+            desc_str = f"Fitur {ft.upper()} kini {'diaktifkan' if st else 'dinonaktifkan'} di grup ini."
+            return await event.reply(
+                "✅ **PERIZINAN GRUP DIPERBARUI**\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• **Grup:** {chat_name} (`{target_chat_id}`)\n"
+                f"• **Target:** `{ft.upper()}`\n"
+                f"• **Status:** {status_icon}\n\n"
+                f"ℹ️ {desc_str}",
+                parse_mode='md'
+            )
+        else:
+            lines = [
+                "✅ **PERIZINAN GRUP DIPERBARUI**",
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                f"• **Grup:** {chat_name} (`{target_chat_id}`)\n",
+                "📋 **Perubahan Fitur:**"
+            ]
+            for ft, st in feat_map.items():
+                st_icon = "🟢 ON" if st else "🔴 OFF"
+                icon = FEATURE_ICONS.get(ft, "🔹")
+                lines.append(f"  • {icon} **{ft.capitalize()}:** {st_icon}")
+            return await event.reply("\n".join(lines), parse_mode='md')
+
+# --- [ EVENT BOT DITAMBAHKAN KE GRUP BARU ] ---
+@app.on(events.ChatAction())
+async def on_bot_group_join_event(event):
+    if not (event.user_joined or event.user_added):
+        return
+    try:
+        me = await app.get_me()
+        users = await event.get_users()
+    except Exception:
+        return
+
+    bot_added = False
+    if event.user_id == me.id:
+        bot_added = True
+    elif users and any(u.id == me.id for u in users):
+        bot_added = True
+
+    if bot_added:
+        chat = await event.get_chat()
+        chat_id = event.chat_id
+        chat_title = getattr(chat, 'title', str(chat_id)) or str(chat_id)
+
+        save_chat_id(chat_id)
+        known_chats[str(chat_id)] = {"name": chat_title, "kind": "Group"}
+        save_db(DB_KNOWN_CHATS, known_chats)
+
+        # Inisialisasi perizinan default: False (Harus izin Owner)
+        perms = load_group_perms()
+        cid_str = str(chat_id)
+        if cid_str not in perms:
+            perms[cid_str] = {
+                "enabled": False,
+                "features": {},
+                "added_at": datetime.now().isoformat()
+            }
+            save_group_perms(perms)
+
+        # Kirim pemberitahuan di grup
+        try:
+            await event.reply(
+                "👋 **Halo semuanya!**\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"Terima kasih telah menambahkan **@{BOT_USERNAME}** ke grup ini.\n\n"
+                "⚠️ **Status Perizinan: Menunggu Persetujuan**\n"
+                "Penggunaan fitur bot di grup ini memerlukan perizinan dari Owner bot.\n\n"
+                "Silakan hubungi Owner bot untuk mengaktifkan bot di grup ini:\n"
+                f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                parse_mode='md'
+            )
+        except Exception:
+            pass
+
+        # Beri tahu Owner via PM
+        if OWNER_ID:
+            try:
+                adder = await event.get_sender()
+                adder_name = getattr(adder, 'first_name', 'Seseorang') if adder else 'Seseorang'
+                adder_id = adder.id if adder else 'Unknown'
+                await app.send_message(
+                    OWNER_ID,
+                    "🔔 **Bot Ditambahkan ke Grup Baru!**\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"• **Grup:** {chat_title}\n"
+                    f"• **ID Grup:** `{chat_id}`\n"
+                    f"• **Oleh:** {adder_name} (`{adder_id}`)\n\n"
+                    "Status saat ini: 🔴 **NONAKTIF (Menunggu Izin)**\n"
+                    "Gunakan perintah berikut untuk memberi izin:\n"
+                    f"`/perm {chat_id} all on`",
+                    parse_mode='md'
+                )
+            except Exception:
+                pass
 
 # --- [ USER SETTINGS COMMANDS ] ---
 @app.on(events.NewMessage(pattern=r"^[/!]statusai(?:@Plendes_bot)?$"))
@@ -1568,6 +2341,8 @@ async def download_and_send_youtube_audio(event, msg, uid, url):
         yt_args = [
             "yt-dlp",
             "--no-playlist", "--newline", "--no-colors",
+            "-f", "bestaudio/best",
+            "-N", "8", "--http-chunk-size", "10M",
             "--extract-audio",
             "--audio-format", "flac",
             "--audio-quality", "0",
@@ -1578,7 +2353,7 @@ async def download_and_send_youtube_audio(event, msg, uid, url):
             "--parse-metadata", "channel:%(artist)s",
             "--parse-metadata", "uploader:%(album_artist)s",
             "--remote-components", "ejs:github",
-            "--cookies", f"{DBBOT}cookies/cookies.txt",
+            *get_yt_cookies_args(),
             "-o", f"{dl_dir}/%(title)s.%(ext)s",
             url
         ]
@@ -1702,6 +2477,7 @@ async def search_and_download_soundcloud(query: str, dl_dir: str) -> Dict[str, A
         "yt-dlp",
         f"scsearch1:{query}",
         "--no-playlist", "--newline", "--no-colors",
+        "-N", "8",
         "-f", "bestaudio[format_id!*=preview]/bestaudio/best",
         "-x", "--audio-format", "mp3",
         "--audio-quality", "0",
@@ -1746,6 +2522,8 @@ async def search_and_download_youtube(query: str, dl_dir: str, msg=None) -> Dict
         "yt-dlp",
         f"ytsearch1:{query}",
         "--no-playlist", "--newline", "--no-colors",
+        "-f", "bestaudio/best",
+        "-N", "8", "--http-chunk-size", "10M",
         "--extract-audio",
         "--audio-format", "flac",
         "--audio-quality", "0",
@@ -1756,7 +2534,7 @@ async def search_and_download_youtube(query: str, dl_dir: str, msg=None) -> Dict
         "--parse-metadata", "channel:%(artist)s",
         "--parse-metadata", "uploader:%(album_artist)s",
         "--remote-components", "ejs:github",
-        "--cookies", f"{DBBOT}cookies/cookies.txt",
+        *get_yt_cookies_args(),
         "-o", out_tmpl
     ]
     try:
@@ -1997,80 +2775,83 @@ async def execute_music_download_with_fallback(msg, uid: int, query: str, start_
         shutil.rmtree(dl_dir, ignore_errors=True)
 
 
-@app.on(events.NewMessage(pattern=r"^[/!]msc(?:\s+(.*))?$"))
+@app.on(events.NewMessage(pattern=r"^[/!]msc(?:@\w+)?(?:\s+(.*))?$"))
 async def cmd_music(event):
     uid = event.sender_id
     raw_arg = (event.pattern_match.group(1) or "").strip()
     args = event.text.split()
     reply = await event.get_reply_message()
     
-    if reply and (reply.video or reply.audio or reply.voice) and not raw_arg:
+    is_media_reply = False
+    if reply and not raw_arg:
+        if reply.video or reply.audio or reply.voice or getattr(reply, 'video_note', None) or getattr(reply, 'gif', None):
+            is_media_reply = True
+        elif getattr(reply, 'document', None) and getattr(reply, 'file', None) and getattr(reply.file, 'mime_type', None):
+            m_type = reply.file.mime_type.lower()
+            if any(t in m_type for t in ['audio', 'video', 'ogg']):
+                is_media_reply = True
+
+    if is_media_reply:
         msg = await event.reply("🧠 `Lagi nyari dan nyocokin...`", parse_mode='md')
-        raw_media = f"temp_raw_{uid}"
-        temp_audio = f"temp_audio_{uid}.mp3"
+        temp_dir = f"{DBBOT}downloads/msc_{uid}_{int(time.time() * 1000)}"
+        os.makedirs(temp_dir, exist_ok=True)
+        raw_media = os.path.join(temp_dir, f"raw_{uid}")
+        temp_audio = os.path.join(temp_dir, f"audio_{uid}.mp3")
         
         try:
             raw_media_path = await reply.download_media(file=raw_media)
-            os.system(f"ffmpeg -i '{raw_media_path}' -t 30 -q:a 0 -map a '{temp_audio}' -y")
-            
-            if not os.path.exists(temp_audio):
-                if raw_media_path and os.path.exists(raw_media_path): os.remove(raw_media_path)
-                return await msg.edit("❌ `Gagal motong audio! FFmpeg di VPS lu lagi ngambek atau filenya ga ada suaranya.`")
-                
-            with open(temp_audio, "rb") as f:
-                audio_b64 = base64.b64encode(f.read()).decode("utf-8")
-                
-            if HAS_SHAZAM and Shazam:
-                try:
-                    shazam = Shazam()
-                    hasil_shazam = await shazam.recognize(temp_audio)
-                    
-                    if hasil_shazam and 'track' in hasil_shazam:
-                        judul = hasil_shazam['track']['title']
-                        artis = hasil_shazam['track']['subtitle']
-                        shazam_answer = f"{judul} {artis}"
-                        
-                        for f in [raw_media, temp_audio]:
-                            if os.path.exists(f): os.remove(f)
-                            
-                        await msg.edit(f"💡 **Shazam:** `\"{shazam_answer}\"`\n🔍 `Lanjut nyari ke YouTube...`", parse_mode='md')
-                        query = shazam_answer
-                        return await process_music_search(event, msg, uid, query)
-                except Exception as e:
-                    logger.error(f"Shazam error, beralih ke Gemini: {e}", exc_info=True)
+            if not raw_media_path or not os.path.exists(raw_media_path):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return await msg.edit("❌ `Gagal mengunduh media dari pesan Telegram.`")
 
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key={GEMINI_KEYS[0]}"
-            payload = {
-                "contents": [{
-                    "parts": [
-                        {"text": """Dengarkan audio ini. Bertindaklah seperti mesin pencari YouTube. Tugasmu adalah memberikan kata kunci pencarian yang paling akurat. JIKA TIDAK TAHU balas TIDAK_TAHU"""},
-                        {"inlineData": {"mimeType": "audio/mp3", "data": audio_b64}}
-                    ]
-                }]
-            }
+            conv_proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-i", raw_media_path,
+                "-t", "30", "-vn", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                temp_audio,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL
+            )
+            await conv_proc.communicate()
             
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload) as response:
-                    res_json = await response.json()
-                    
+            if not os.path.exists(temp_audio) or os.path.getsize(temp_audio) == 0:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return await msg.edit("❌ `Media ini tidak memiliki trek audio atau file audio kosong.`")
+                
+            if not HAS_SHAZAM or not Shazam:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return await msg.edit("❌ `Modul Shazam tidak aktif di sistem bot.`", parse_mode='md')
+
+            shazam_inst = None
+            shazam_answer = None
             try:
-                gemini_answer = res_json['candidates'][0]['content']['parts'][0]['text'].strip()
-            except:
-                gemini_answer = None
-                
-            for f in [raw_media, temp_audio]:
-                if os.path.exists(f): os.remove(f)
-                
-            if not gemini_answer or "tidak_tahu" in gemini_answer.lower() or len(gemini_answer) > 55:
-                return await msg.edit("❌ `Gemini & Shazam udah angkat tangan Ngab, sound JJ-nya terlalu sesat!`", parse_mode='md')
-                
-            await msg.edit(f"💡 **Gemini:** `\"{gemini_answer}\"`\n🔍 `Lanjut nyari ke YouTube...`", parse_mode='md')
-            return await process_music_search(event, msg, uid, gemini_answer)
+                shazam_inst = Shazam()
+                hasil_shazam = await asyncio.wait_for(shazam_inst.recognize(temp_audio), timeout=25.0)
+
+                if hasil_shazam and isinstance(hasil_shazam, dict):
+                    track = hasil_shazam.get('track')
+                    if track:
+                        judul = track.get('title', '').strip()
+                        artis = track.get('subtitle', '').strip()
+                        shazam_answer = f"{judul} {artis}".strip()
+            except Exception as e:
+                logger.error(f"[Shazam] Error saat mengenali audio: {e}", exc_info=True)
+            finally:
+                if shazam_inst and hasattr(shazam_inst, 'close'):
+                    try:
+                        await shazam_inst.close()
+                    except Exception:
+                        pass
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+            if not shazam_answer:
+                return await msg.edit("❌ `Shazam tidak dapat mengenali lagu dari audio ini. Pastikan audionya jelas tanpa banyak noise/obrolan!`", parse_mode='md')
+
+            await msg.edit(f"💡 **Shazam:** `\"{shazam_answer}\"`\n🔍 `Lanjut nyari ke YouTube...`", parse_mode='md')
+            return await process_music_search(event, msg, uid, shazam_answer)
             
         except Exception as e:
             logger.error(f"Error sistem MSC: {e}", exc_info=True)
-            for f in [raw_media, temp_audio]:
-                if os.path.exists(f): os.remove(f)
+            shutil.rmtree(temp_dir, ignore_errors=True)
             return await msg.edit(f"❌ `Error sistem Ngab: {str(e)}`")
 
     url_candidate = ""
@@ -2140,8 +2921,8 @@ async def cmd_music(event):
 async def process_music_search(event, msg, uid, query):
     yt_args = [
         "yt-dlp", f"ytsearch10:{query}", "--flat-playlist", "--dump-json", "--ignore-errors",
-        "--remote-components", "ejs:github", 
-        "--cookies", f"{DBBOT}cookies/cookies.txt"
+        "--remote-components", "ejs:github",
+        *get_yt_cookies_args()
     ]
     
     try:
@@ -2284,7 +3065,7 @@ async def cb_dlmusic(event):
             "--parse-metadata", "channel:%(artist)s", 
             "--parse-metadata", "uploader:%(album_artist)s", 
             "--remote-components", "ejs:github",
-            "--cookies", f"{DBBOT}cookies/cookies.txt",
+            *get_yt_cookies_args(),
             "-o", f"{dl_dir}/%(title)s.%(ext)s", 
             url
         ]
@@ -2417,29 +3198,173 @@ async def cb_dlmusic(event):
             shutil.rmtree(dl_dir, ignore_errors=True)
 
 #--- [ DOWNLOADER ] ---
+def get_url_platform_info(url: str) -> tuple[str, str]:
+    u = url.lower()
+    if any(k in u for k in ["tiktok.com", "vm.tiktok", "vt.tiktok"]):
+        return "TikTok", "🎵"
+    elif any(k in u for k in ["instagram.com", "instagr.am"]):
+        return "Instagram", "📸"
+    elif any(k in u for k in ["youtube.com", "youtu.be"]):
+        return "YouTube", "▶️"
+    elif any(k in u for k in ["x.com", "twitter.com"]):
+        return "X/Twitter", "🐦"
+    elif any(k in u for k in ["threads.net", "threads.com"]):
+        return "Threads", "🧵"
+    elif any(k in u for k in ["pinterest.com", "pin.it"]):
+        return "Pinterest", "📌"
+    elif any(k in u for k in ["reddit.com", "redd.it"]):
+        return "Reddit", "🤖"
+    elif any(k in u for k in ["facebook.com", "fb.watch"]):
+        return "Facebook", "👥"
+    elif any(k in u for k in ["capcut.com", "capcutshare.com"]):
+        return "CapCut", "🎬"
+    elif any(k in u for k in ["spotify.com", "spotify.link", "spoti.fi"]):
+        return "Spotify", "🎧"
+    elif any(k in u for k in ["soundcloud.com", "snd.sc"]):
+        return "SoundCloud", "☁️"
+    elif any(k in u for k in ["pixiv.net", "pximg.net"]):
+        return "Pixiv", "🎨"
+    elif "bsky.app" in u:
+        return "Bluesky", "🦋"
+    return "Media", "⚡"
+
+
+# Karakter prefix perintah yang lazim digunakan bot Telegram
+_DL_PREFIX_CHARS = ('/', '!', '.', '#', '?', '$', ',', '>', '~', ';', '%', '^', '&', '*', '+', '=')
+
+# Perintah bot lain (misal VC music player, YouTube bots, search, utility) yang tidak boleh dibajak downloader
+_FOREIGN_COMMANDS = {
+    # YouTube & Music Player bots (VC players / Rose / Yukki / GroupMusic / Victoria dll)
+    "yt", "youtube", "ytdl", "play", "vplay", "cplay", "stream", "song", "music",
+    "audio", "lirik", "lyrics", "queue", "playlist", "search", "spotify", "sp",
+    "soundcloud", "sc", "radio", "pause", "resume", "skip",
+    # Platform prefixes yang sering dijadikan trigger bot lain
+    "tt", "tiktok", "ig", "insta", "instagram", "reels", "fb", "facebook",
+    "tw", "twitter", "threads", "pin", "pinterest", "reddit", "bsky",
+    # Utility bot commands
+    "qr", "scan", "check", "short", "shorten", "bitly", "tinyurl", "vt",
+    "virustotal", "whois", "ping", "info", "help", "start",
+    # Perintah internal bot sendiri yang mengonsumsi link/teks
+    "mirror", "kang", "snatch", "qu", "quote", "aigm", "aigv", "draw",
+    "asupan", "filter", "racing", "f1", "motogp", "msc", "gemini", "ai", "gpt"
+}
+
+_EXPLICIT_DL_COMMANDS = {
+    "dl", "download", "unduh", "tarik", "sedot", "save", "ambil", "get", "dwn"
+}
+
+
 @app.on(events.NewMessage())
 async def universal_downloader_handler(event):
     if not event.text: return
+    me = await app.get_me()
     reply = await event.get_reply_message()
-    if reply and reply.sender_id == (await app.get_me()).id: return
+    if reply and reply.sender_id == me.id: return
 
-    text_clean = event.text.strip().lower()
-    first_token = text_clean.split()[0] if text_clean.split() else ""
-    if re.match(r"^[/!](?:kang|snatch|msc)(?:@\w+)?$", first_token):
+    raw_text = event.text.strip()
+    words = raw_text.split()
+    if not words: return
+
+    bot_username = (me.username or "plendes_bot").lower()
+    first_token = words[0].lower()
+
+    # 1. Jika pesan memanggil bot lain secara spesifik (@other_bot), jangan bajak request-nya
+    if first_token.startswith('@'):
+        mentioned = first_token.lstrip('@').split(':')[0]
+        if mentioned != bot_username:
+            return
+
+    # Bersihkan prefix simbol dan postfix @bot
+    cmd_name = re.sub(r'^[/' + re.escape(''.join(_DL_PREFIX_CHARS)) + r']+', '', first_token).split('@')[0]
+    is_explicit_dl = cmd_name in _EXPLICIT_DL_COMMANDS
+
+    # 2. Jika pesan diawali simbol prefix perintah (misal /yt, !play, .check, /aigm) dan bukan perintah download eksplisit
+    has_prefix = any(first_token.startswith(p) for p in _DL_PREFIX_CHARS)
+    if has_prefix and not is_explicit_dl:
+        return
+
+    # 3. Jika token pertama adalah perintah luar tanpa prefix (misal: "yt <link>", "play <link>", "song <link>")
+    if cmd_name in _FOREIGN_COMMANDS and not is_explicit_dl:
         return
 
     uid = event.sender_id
-    valid_urls = []
-    
-    urls_in_text = re.findall(r'(https?://[^\s]+)', event.text)
-    
-    for url in urls_in_text:
-        if re.search(r'(tiktok\.com|instagram\.com|youtube\.com|youtu\.be|x\.com|twitter\.com|facebook\.com|fb\.watch|threads\.(com|net)|pin\.it|pinterest\.com|vm\.tiktok|vt\.tiktok|reddit\.com|redd\.it|bsky\.app|capcut\.com|capcutshare\.com|soundcloud\.com|snd\.sc|spotify\.com|spotify\.link|spoti\.fi|pixiv\.net|pximg\.net)', url):
-            valid_urls.append(url)
 
-    valid_urls = list(set(valid_urls))
+    # Cek blacklist di level downloader: user blacklist diabaikan secara silent
+    bl_users = load_db(DB_BLACKLIST, default_type=list)
+    if uid in bl_users:
+        return
+
+    # Cek izin grup untuk downloader
+    if event.is_group:
+        special_users = load_db(DB_SPECIAL, default_type=list)
+        is_owner = (uid == OWNER_ID)
+        is_special = (uid in special_users)
+        if not (is_owner or is_special):
+            allowed, reason = check_group_permission(event.chat_id, "downloader")
+            if not allowed:
+                try:
+                    await event.reply(
+                        "⚠️ **FITUR DINONAKTIFKAN**\n"
+                        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                        "Fitur **DOWNLOADER** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
+                        "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
+                        f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                        parse_mode='md'
+                    )
+                except Exception:
+                    pass
+                return
+
+    raw_urls = re.findall(r'(https?://[^\s]+)', event.text)
+    if not raw_urls:
+        return
+
+    # 4. Cek kata sebelum URL pertama (misal: "@Plendes_bot yt https://...", "tolong play https://...")
+    first_url_pos = event.text.find(raw_urls[0])
+    text_before_url = event.text[:first_url_pos].strip().split()
+    if text_before_url:
+        prev_word = re.sub(r'^[/' + re.escape(''.join(_DL_PREFIX_CHARS)) + r']+', '', text_before_url[-1].lower()).split('@')[0]
+        if prev_word in _FOREIGN_COMMANDS and prev_word not in _EXPLICIT_DL_COMMANDS:
+            return
+
+    valid_urls = []
+    supported_pattern = re.compile(
+        r'(tiktok\.com|instagram\.com|instagr\.am|ig\.me|ddinstagram\.com|youtube\.com|youtu\.be|x\.com|twitter\.com|'
+        r'facebook\.com|fb\.watch|threads\.(?:com|net)|pin\.it|pinterest\.com|'
+        r'vm\.tiktok|vt\.tiktok|reddit\.com|redd\.it|bsky\.app|capcut\.com|'
+        r'capcutshare\.com|soundcloud\.com|snd\.sc|spotify\.com|spotify\.link|spoti\.fi|pixiv\.net|pximg\.net)',
+        re.I
+    )
+
+    for url in raw_urls:
+        # Bersihkan tanda baca di akhir link (seperti '.', ',', '!', '?', ')', dll)
+        cleaned_url = re.sub(r'[\.,!?:;)\"\'>\]]+$', '', url)
+        if supported_pattern.search(cleaned_url):
+            valid_urls.append(cleaned_url)
+
+    # Hilangkan duplikat sembari menjaga urutan kemunculan
+    seen = set()
+    valid_urls = [u for u in valid_urls if not (u in seen or seen.add(u))]
     if not valid_urls:
         return
+
+    # Filter obrolan santai di Grup:
+    # Jika di grup/supergroup dan pesan panjang (> 15 kata) tanpa mention bot atau kata kunci download,
+    # jangan unduh sembarangan (user hanya berbagi link dalam konteks diskusi).
+    is_private = event.is_private
+    if not is_private and not is_explicit_dl:
+        lower_text = raw_text.lower()
+        bot_mention = f"@{me.username.lower()}" if me.username else "@plendes_bot"
+        has_bot_mention = (bot_mention in lower_text) or (reply and reply.sender_id == me.id)
+        dl_intent_keywords = [
+            "dl", "download", "unduh", "save", "bot", "tarik", "sedot", "ambil",
+            "convert", "puter", "putar", "play", "dwn", "mp4", "mp3", "vid", "video", "lagu"
+        ]
+        has_dl_intent = any(re.search(r'\b' + re.escape(kw) + r'\b', lower_text) for kw in dl_intent_keywords)
+
+        if len(words) > 15 and not has_bot_mention and not has_dl_intent:
+            return
+
     user_res = get_user_res(uid)
     download_folder = f"{DBBOT}/downloads/univ_{uid}_{int(time.time())}"
     threads_downloader = ThreadsScraper(download_dir=download_folder, cookie_file=f"{DBBOT}cookies/threads.json")
@@ -2457,7 +3382,16 @@ async def universal_downloader_handler(event):
     pixiv_downloader = PixivScraper(download_dir=download_folder, cookie_file=f"{DBBOT}cookies/pixiv.txt")
     os.makedirs(download_folder, exist_ok=True)
 
-    status_msg = await event.reply(f"⏳ `Found {len(valid_urls)} link. Starting Downloading`", parse_mode='md')
+    if len(valid_urls) == 1:
+        p_name, p_icon = get_url_platform_info(valid_urls[0])
+        status_msg = await event.reply(f"{p_icon} **[{p_name}]** `Nemu Link, mrosses...`", parse_mode='md')
+    else:
+        platforms = list(dict.fromkeys([get_url_platform_info(u)[0] for u in valid_urls]))
+        status_msg = await event.reply(
+            f"🎯 Nemu **[Multi-Downloader]** {len(valid_urls)} link ({', '.join(platforms)})\n"
+            f"⏳ ` Otw Download...`",
+            parse_mode='md'
+        )
 
     try:
         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -2511,7 +3445,7 @@ async def universal_downloader_handler(event):
                     
                 post_data = result["data"]
                 
-                caption_final = f"✨ <b>@{post_data['username']}<b>\n\n<blockquote expandable>{html.escape(post_data['caption'][:800])}</blockquote>\n\n❤️ {post_data['like_count']} Likes | 💬 {post_data['reply_count']} Replies\nDownloaded By @Plendes_bot"
+                caption_final = f"✨ <b>@{post_data['username']}</b>\n\n<blockquote expandable>{html.escape(post_data['caption'][:800])}</blockquote>\n\n❤️ {post_data['like_count']} Likes | 💬 {post_data['reply_count']} Replies\nDownloaded By @Plendes_bot"
 
                 if not post_data.get("downloaded_files"):
                     await app.send_message(event.chat_id, caption_final, parse_mode='html')
@@ -2519,38 +3453,16 @@ async def universal_downloader_handler(event):
 
                 try:
                     thread_files = post_data["downloaded_files"]
-                    thread_videos = [f for f in thread_files if f.lower().endswith('.mp4')]
                     upload_start = time.time()
-                    sent_msgs_all = []
-
-                    if len(thread_files) == 1 and thread_videos:
-                        uploaded_turbo = await fast_telethon.fast_upload(
-                            app,
-                            thread_videos[0],
-                            progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                        )
-                        sent_msg = await app.send_file(
-                            event.chat_id,
-                            file=uploaded_turbo,
-                            caption=caption_final,
-                            parse_mode='html',
-                            supports_streaming=True,
-                            progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                        )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(thread_files), 10):
-                            chunk = thread_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=thread_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -2566,7 +3478,7 @@ async def universal_downloader_handler(event):
 
                 continue
 
-            if "instagram.com" in url:
+            if any(k in url.lower() for k in ["instagram.com", "instagr.am", "ig.me", "ddinstagram.com"]):
                 if url in cache_db:
                     try:
                         await status_msg.edit(f"⚡ `[Link {idx}/{len(valid_urls)}] Caching...`", parse_mode='md')
@@ -2623,46 +3535,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-
-                    if len(ig_files) == 1:
-                        single = ig_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(ig_files), 10):
-                            chunk = ig_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=ig_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -2743,46 +3624,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-
-                    if len(reddit_files) == 1:
-                        single = reddit_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(reddit_files), 10):
-                            chunk = reddit_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=reddit_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -2854,46 +3704,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-
-                    if len(tt_files) == 1:
-                        single = tt_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(tt_files), 10):
-                            chunk = tt_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=tt_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -2963,46 +3782,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-
-                    if len(tw_files) == 1:
-                        single = tw_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(tw_files), 10):
-                            chunk = tw_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=tw_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -3074,46 +3862,22 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=yt_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
-                    if len(yt_files) == 1:
-                        single = yt_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(yt_files), 10):
-                            chunk = yt_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    for f in yt_files:
+                        try:
+                            if os.path.exists(f):
+                                os.remove(f)
+                        except Exception:
+                            pass
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -3183,45 +3947,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-                    if len(pin_files) == 1:
-                        single = pin_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(pin_files), 10):
-                            chunk = pin_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=pin_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -3288,45 +4022,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-                    if len(bsky_files) == 1:
-                        single = bsky_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(bsky_files), 10):
-                            chunk = bsky_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=bsky_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -3393,45 +4097,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-                    if len(fb_files) == 1:
-                        single = fb_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(fb_files), 10):
-                            chunk = fb_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=fb_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -3498,45 +4172,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-                    if len(cc_files) == 1:
-                        single = cc_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(cc_files), 10):
-                            chunk = cc_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=cc_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -3744,45 +4388,15 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
-                    sent_msgs_all = []
-                    if len(pix_files) == 1:
-                        single = pix_files[0]
-                        is_mp4 = single.lower().endswith('.mp4')
-                        if is_mp4:
-                            uploaded_turbo = await fast_telethon.fast_upload(
-                                app,
-                                single,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=uploaded_turbo,
-                                caption=caption_final,
-                                parse_mode='html',
-                                supports_streaming=True,
-                                progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                            )
-                        else:
-                            sent_msg = await app.send_file(
-                                event.chat_id,
-                                file=single,
-                                caption=caption_final,
-                                parse_mode='html'
-                            )
-                        sent_msgs_all.append(sent_msg)
-                    else:
-                        for chunk_start in range(0, len(pix_files), 10):
-                            chunk = pix_files[chunk_start:chunk_start + 10]
-                            sent_chunk = await app.send_file(
-                                event.chat_id,
-                                file=chunk,
-                                caption=caption_final if chunk_start == 0 else None,
-                                parse_mode='html'
-                            )
-                            if isinstance(sent_chunk, list):
-                                sent_msgs_all.extend(sent_chunk)
-                            elif sent_chunk:
-                                sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=pix_files,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -3840,12 +4454,13 @@ async def universal_downloader_handler(event):
             yt_args = [
                 "yt-dlp", 
                 "--no-playlist", "--newline", "--no-colors",
+                "-N", "8", "--http-chunk-size", "10M",
                 "-S", "res:1080,ext:mp4:m4a", 
                 "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best", 
                 "--merge-output-format", "mp4",
                 "--write-info-json",             
                 "--remote-components", "ejs:github",
-                "--cookies", f"{DBBOT}cookies/cookies.txt",
+                *get_yt_cookies_args(),
                 "-o", file_path, url
             ]
 
@@ -3885,20 +4500,6 @@ async def universal_downloader_handler(event):
 
             downloaded_files = glob.glob(f"{download_folder}/{event.id}_vid{idx}.*")
             actual_file = next((f for f in downloaded_files if not f.endswith((".part", ".ytdl", ".json"))), None)
-
-            if not actual_file:
-                try: 
-                    await status_msg.edit("📸 `DOWNLOADING IMAGE...`", parse_mode='md')
-                except: pass
-                
-                process_img = await asyncio.create_subprocess_exec(
-                    "gallery-dl",
-                    "--directory", download_folder, 
-                    "--cookies", f"{DBBOT}cookies/cookies.txt",
-                    "--write-metadata", 
-                    url
-                )
-                await process_img.communicate()
 
             judul_postingan = "Media berhasil diunduh!"
             nama_creator = "Unknown"
@@ -3967,37 +4568,26 @@ async def universal_downloader_handler(event):
                 sent_msgs_all = []
 
                 if list_video:
-                    is_mp4 = list_video[0].lower().endswith('.mp4')
-                    
-                    uploaded_turbo = await fast_telethon.fast_upload(
-                        app, 
-                        list_video[0],
-                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
-                    )
-                    
-                    sent_msg = await app.send_file(
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
                         event.chat_id,
-                        file=uploaded_turbo, 
+                        files=list_video,
                         caption=caption_final,
                         parse_mode='html',
-                        supports_streaming=is_mp4,
+                        supports_streaming=True,
                         progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
                     )
-                    sent_msgs_all.append(sent_msg)
                 elif list_foto:
                     list_foto.sort()
-                    for chunk_start in range(0, len(list_foto), 10):
-                        chunk = list_foto[chunk_start:chunk_start + 10]
-                        sent_chunk = await app.send_file(
-                            event.chat_id,
-                            file=chunk,
-                            caption=caption_final if chunk_start == 0 else None,
-                            parse_mode='html'
-                        )
-                        if isinstance(sent_chunk, list):
-                            sent_msgs_all.extend(sent_chunk)
-                        elif sent_chunk:
-                            sent_msgs_all.append(sent_chunk)
+                    sent_msgs_all = await fast_telethon.fast_send_media_group(
+                        app,
+                        event.chat_id,
+                        files=list_foto,
+                        caption=caption_final,
+                        parse_mode='html',
+                        supports_streaming=True,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
                 else:
                     await event.reply("❌Gagal mendownload media. Link mungkin rusak atau file gagal ditarik.")
                 
@@ -5078,53 +5668,219 @@ async def prayer_reminder_loop():
 # --- [ HANDLERS - CALLBACKS UMUM ] ---
 @app.on(events.CallbackQuery(pattern=b"^back_to_main$"))
 async def back_to_main(event):
-    sender = await event.get_sender()
-    first_name = getattr(sender, 'first_name', 'Bro')
-    await event.edit(
-        f"👋 <b>Halo, {first_name}!</b>\n\n"
-        "Gue adalah <b>Alya dan Gavin</b>, kalo ada kritik dan saran boleh ke @Dwischatten ya.\n"
-        "Pilih menu di bawah buat bantuan:",
-        buttons=get_main_menu(), parse_mode='html'
-    )
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    try:
+        first_name = "Bro"
+        try:
+            sender = await event.get_sender()
+            if sender and getattr(sender, 'first_name', None):
+                first_name = sender.first_name
+        except Exception:
+            pass
 
-@app.on(events.CallbackQuery(pattern=b"^help_ai$"))
-async def callback_help_ai(event):
-    text = (
-        "<b>🤖 FITUR AI</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-        "• <code>/aigm &lt;tanya&gt;</code> - Gemini (Bisa analisis foto, video, & dokumen)\n"
-        "• <code>/aigv &lt;tanya&gt;</code> - AI pake Voice Note\n"
-        "• <code>/draw &lt;prompt&gt;</code> - Bikin gambar AI\n"
-        "• <code>.setstyle &lt;gaya&gt;</code> - Ubah Kepribadian AI\n"
-        "• <code>.statusai</code> - Cek Kepribadian Aktif"
-    )
-    await event.edit(text, buttons=get_back_button(), parse_mode='html')
+        start_text = (
+            f"👋 <b>Halo, {html.escape(first_name)}!</b>\n\n"
+            "Kenalin, gue <b>Plendes Bot</b>. Bot santai yang bisa nemenin dan bantu-bantu kebutuhan harian lo di Telegram — mulai dari download video medsos, cari & dengerin musik, ngobrol bareng AI, sampai beberapa tools lainnya.\n\n"
+            "Ketik <b>/help</b> atau klik tombol di bawah buat lihat daftar perintah lengkap yang bisa lo pake ya!"
+        )
+        await event.edit(start_text, buttons=get_start_menu(), parse_mode='html')
+    except Exception as e:
+        logger.error(f"[back_to_main] Error: {e}", exc_info=True)
+
+@app.on(events.CallbackQuery(pattern=b"^help_full$"))
+async def callback_help_full(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    try:
+        await event.edit(get_help_text(), buttons=get_help_menu(event.sender_id), parse_mode='html')
+    except Exception as e:
+        logger.error(f"[callback_help_full] Error edit: {e}", exc_info=True)
+        try:
+            await event.reply(get_help_text(), buttons=get_help_menu(event.sender_id), parse_mode='html')
+        except Exception as e2:
+            logger.error(f"[callback_help_full] Fallback reply error: {e2}", exc_info=True)
 
 @app.on(events.CallbackQuery(pattern=b"^help_dl$"))
 async def callback_help_dl(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
     text = (
-        "<b>📥 FITUR DOWNLOADER & TOOLS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-        "• <b>Universal Downloader:</b> Kirim link langsung (IG, TikTok, X, Reddit, Threads, YT, Pinterest, Bluesky, FB, CapCut, SoundCloud, Spotify, Pixiv)\n"
-        "• <code>/snatch [emoji]</code> atau <code>/kang</code> - Ubah foto/video/GIF/stiker atau link sosmed jadi Sticker Pack Telegram\n"
-        "• <code>/asupan [tag]</code> - Video random FYP otomatis dengan tombol Next\n"
-        "• <code>/mirror &lt;link/reply&gt;</code> - Mirror file ke Gofile\n"
-        "• <code>/msc &lt;judul/link&gt;</code> - Download audio dari link Spotify, YouTube, SoundCloud, atau cari judul lagu"
+        "<b>📥 DOWNLOADER & MEDIA</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "• <b>Auto-Downloader:</b> Tinggal kirim link sosmed langsung ke chat!\n"
+        "  └ Support: TikTok (tanpa watermark), Instagram (Reels/Carousel/Story), YouTube/Shorts, X/Twitter, FB, Threads, Pinterest, Reddit, Spotify, SoundCloud, CapCut, Bluesky, Pixiv.\n"
+        "• <code>/snatch [emoji]</code> atau <code>/kang</code> - Ambil/ekstrak foto, video, GIF, atau stiker jadi Sticker Pack Telegram.\n"
+        "• <code>/mirror &lt;link / reply file&gt;</code> - Mirror & upload file/link ke cloud storage Gofile.\n"
+        "• <code>/vidset</code> - Ganti format pengiriman video (streaming MP4 atau dokumen file)."
     )
-    await event.edit(text, buttons=get_back_button(), parse_mode='html')
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_msc$"))
+async def callback_help_msc(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>🎵 MUSIK & AUDIO</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "• <code>/msc &lt;judul lagu&gt;</code> - Cari lagu di YouTube, Spotify, atau SoundCloud dengan tombol pemilih platform.\n"
+        "• <code>/msc &lt;link lagu&gt;</code> - Download audio MP3 dari Spotify, YouTube, atau SoundCloud lengkap dengan cover art & tags.\n"
+        "• <b>Deteksi Lagu:</b> Reply audio, video, atau voice note apa aja pake <code>/msc</code> buat deteksi judul lagu & artisnya otomatis (Shazam)."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_ai$"))
+async def callback_help_ai(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>🤖 FITUR ARTIFICIAL INTELLIGENCE (AI)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "• <code>/aigm &lt;pertanyaan&gt;</code> - Ngobrol & tanya Gemini AI (bisa juga sambil reply foto atau dokumen).\n"
+        "• <code>/aigv &lt;pertanyaan&gt;</code> - Tanya AI dengan balasan pesan suara (Voice Note).\n"
+        "• <code>/draw &lt;prompt&gt;</code> - Bikin gambar ilustrasi AI dari teks deskripsi.\n"
+        "• <code>/setstyle &lt;gaya&gt;</code> - Ubah gaya/kepribadian ngobrol AI (santai, wibu, sarkas, tsundere, dll).\n"
+        "• <code>/statusai</code> - Cek gaya ngobrol AI yang lagi aktif di akunmu."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_tools$"))
+async def callback_help_tools(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>🛠️ TOOLS & UTILITAS</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "• <code>/ping</code> - Cek latency dan respon bot (bisa untuk semua user).\n"
+        "• <code>/stats</code> - Cek statistik & server bot (bisa untuk semua user).\n"
+        "• <code>/praytime [kota]</code> - Jadwal sholat harian 5 waktu & hitung mundur adzan berikutnya.\n"
+        "• <code>/info</code> (reply / id) - Cek detail informasi profil akun Telegram.\n"
+        "• <code>/changelog</code> - Catatan riwayat pembaruan & update fitur bot."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
 
 @app.on(events.CallbackQuery(pattern=b"^help_racing$"))
 async def callback_help_racing(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
     text = (
-        "<b>🏎️ FITUR RACING HUB</b>\n━━━━━━━━━━━━━━━━━━━━\n"
-        "Klasemen & Hasil Balapan real-time dengan tampilan siaran TV resmi!\n\n"
-        "• <code>/racing</code> - Buka dashboard siaran balapan interaktif\n"
-        "• <code>/f1</code> - Klasemen Pembalap & Konstruktor Formula 1\n"
-        "• <code>/motogp</code> - Klasemen & Hasil Race MotoGP\n\n"
-        "<i>Semua grafik dirender otomatis dengan layout broadcast resmi (dark theme, spotlight leader, dll).</i>"
+        "<b>🏎️ RACING HUB (WIP)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>⚠️ Fitur ini masih tahap pengembangan (WIP), belum begitu stabil ya.</i>\n\n"
+        "• <code>/racing</code> - Buka dashboard navigasi siaran balap F1 & MotoGP.\n"
+        "• <code>/f1 [drivers|constructors|schedule|race]</code> - Klasemen & jadwal balapan Formula 1.\n"
+        "• <code>/motogp [riders|schedule|race]</code> - Klasemen & jadwal balapan MotoGP."
     )
-    await event.edit(text, buttons=get_back_button(), parse_mode='html')
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_quote$"))
+async def callback_help_quote(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>💬 QUOTE STICKER (WIP)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>⚠️ Fitur ini masih tahap pengembangan (WIP), belum begitu stabil ya.</i>\n\n"
+        "• <code>/qu</code> (reply pesan) - Ubah pesan yang dibalas jadi stiker gelembung ucapan Telegram ala Quotly.\n"
+        "• <code>/qu &lt;2-10&gt;</code> - Gabungin 2 sampai 10 pesan berurutan jadi satu stiker.\n"
+        "• <code>/qu &lt;teks custom&gt;</code> - Buat stiker kutipan pake teks yang ditentukan."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_asupan$"))
+async def callback_help_asupan(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>🔞 ASUPAN (WIP)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>⚠️ Fitur ini masih tahap pengembangan (WIP), belum begitu stabil ya.</i>\n\n"
+        "• <code>/asupan [tag]</code> - Kirim video asupan acak dari database dengan tombol Next.\n"
+        "• <code>/asupopt</code> - Menu pengaturan opsi & kategori video asupan."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_grup$"))
+async def callback_help_grup(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>🛡️ GRUP & MODERASI (WIP)</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "<i>⚠️ Fitur ini masih tahap pengembangan (WIP), belum begitu stabil ya.</i>\n\n"
+        "<b>Keamanan & Anti-Bot:</b>\n"
+        "• <code>/verify [on/off]</code> - Gerbang verifikasi AI anti-bot untuk member baru via DM.\n\n"
+        "<b>Filter Kata & Pesan:</b>\n"
+        "• <code>/filter &lt;kata&gt; &lt;balasan&gt;</code> - Pasang balasan otomatis saat kata disebut.\n"
+        "• <code>/filters</code> | <code>/stop &lt;kata&gt;</code> | <code>/stopall</code> - Kelola filter kata.\n\n"
+        "<b>Catatan (Notes):</b>\n"
+        "• <code>/save &lt;nama&gt; &lt;balasan&gt;</code> - Simpan catatan di grup.\n"
+        "• <code>/get &lt;nama&gt;</code> atau <code>#nama</code> - Panggil catatan yang tersimpan.\n"
+        "• <code>/notes</code> | <code>/clear &lt;nama&gt;</code> - Daftar dan hapus catatan.\n"
+        "• <code>/notereply [on/off]</code> - Atur balasan reply saat note dipanggil.\n\n"
+        "<b>Sambutan & Moderasi:</b>\n"
+        "• <code>/welcome [on/off]</code> | <code>/setwelcome &lt;pesan&gt;</code> - Sambutan member baru.\n"
+        "• <code>/ban</code> | <code>/unban</code> (reply) - Banned / unbanned member.\n"
+        "• <code>/mute</code> | <code>/unmute</code> (reply) - Mute / unmute member.\n"
+        "• <code>/kick</code> (reply) - Kick member keluar dari grup."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_admin$"))
+async def callback_help_admin(event):
+    if not is_owner_or_su(event.sender_id):
+        try:
+            return await event.answer("⛔ Menu ini khusus Owner & Super User ya!", alert=True)
+        except Exception:
+            return
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>👑 KHUSUS OWNER & SUPER USER</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "• <code>/perm [fitur] [on/off]</code> - Atur izin firewall modul bot di grup (downloader, ai, music, racing, tools, dll).\n"
+        "• <code>/permlist</code> - Cek status izin seluruh modul di grup saat ini.\n"
+        "• <code>/ann &lt;pesan&gt;</code> - Broadcast pengumuman global ke seluruh pengguna & grup.\n"
+        "• <code>/addsu &lt;id&gt;</code> | <code>/rmsu &lt;id&gt;</code> - Tambah / hapus Super User.\n"
+        "• <code>/bl &lt;id&gt;</code> | <code>/unbl &lt;id&gt;</code> - Blacklist / unblacklist pengguna atau chat.\n"
+        "• <code>/restart</code> atau <code>/update</code> - Restart bot in-place di server."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
+
+@app.on(events.CallbackQuery(pattern=b"^help_owner$"))
+async def callback_help_owner(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
+    text = (
+        "<b>💬 CHAT DENGAN OWNER</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        "Kamu bisa ngobrol langsung secara privat sama Owner bot:\n\n"
+        "• Ketik <code>/chatowner</code> di PC (Private Chat) dengan bot buat mulai sesi obrolan.\n"
+        "• Setelah Owner nerima permintaanmu, pesan yang kamu kirim bakal langsung diterusin ke Owner.\n"
+        "• Ketik <code>/stopchat</code> kapan aja buat mengakhiri sesi chat."
+    )
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
 
 @app.on(events.CallbackQuery(pattern=b"^sys_info$"))
 async def callback_sys_info(event):
+    try:
+        await event.answer()
+    except Exception:
+        pass
     uptime_sec = int(time.time() - start_time)
     hours, remainder = divmod(uptime_sec, 3600)
     minutes, seconds = divmod(remainder, 60)
@@ -5139,7 +5895,7 @@ async def callback_sys_info(event):
         f"• <b>RAM:</b> {ram_usage}\n"
         f"• <b>Bot:</b> @Plendes_bot"
     )
-    await event.edit(text, buttons=get_back_button(), parse_mode='html')
+    await event.edit(text, buttons=get_back_to_help_button(), parse_mode='html')
     
 try:
     import psutil
@@ -5377,7 +6133,6 @@ def render_dashboard(stats, net_speed, avatar_source=None):
 # --- [ HANDLER COMMAND /STATS ATAU /INFO ] ---
 @app.on(events.NewMessage(pattern=r"^[/!]stats(?:@Plendes_bot)?$"))
 async def stats_cmd_handler(event):
-    if event.sender_id != OWNER_ID: return
     if not psutil or not Image:
         return await event.reply("❌ **Library Kurang!**\nJalanin: `pip install Pillow psutil`\n`sudo apt install fonts-dejavu`")
     
@@ -5481,6 +6236,72 @@ async def _track_known_chats(event):
     except Exception as e:
         logger.error(f"[chat-tracker] Gagal nyatet chat: {e}")
 
+IPC_SOCKET_PATH = os.environ.get("BOT_IPC_SOCKET", "/tmp/tgbot_interactive.sock")
+_ipc_clients = set()
+
+def get_systemd_unit_name() -> Optional[str]:
+    """Mengambil nama systemd unit secara dinamis dari cgroup proses saat ini."""
+    try:
+        if os.path.exists("/proc/self/cgroup"):
+            with open("/proc/self/cgroup", "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if ".service" in line:
+                        for part in line.split("/"):
+                            if part.endswith(".service"):
+                                return part
+    except Exception:
+        pass
+    return None
+
+def is_systemd_service() -> bool:
+    """Deteksi dinamis 100% tanpa hardcode apakah proses berjalan di bawah systemd."""
+    if os.environ.get("INVOCATION_ID") or os.environ.get("JOURNAL_STREAM"):
+        return True
+    if get_systemd_unit_name():
+        return True
+    return False
+
+def broadcast_ipc_output(ansi_text: str):
+    """Kirim output ANSI ke seluruh client konsol attach yang sedang terhubung."""
+    global _ipc_clients
+    if not _ipc_clients:
+        return
+    msg_bytes = json.dumps({"type": "output", "ansi": ansi_text}).encode("utf-8") + b"\n"
+    dead = set()
+    for writer in list(_ipc_clients):
+        try:
+            writer.write(msg_bytes)
+        except Exception:
+            dead.add(writer)
+    for writer in dead:
+        _ipc_clients.discard(writer)
+
+def broadcast_ipc_state():
+    """Kirim update status sesi aktif (chat, unread, notif) ke seluruh client attach."""
+    global _ipc_clients
+    if not _ipc_clients:
+        return
+    payload = {
+        "type": "state",
+        "current_chat": {
+            "name": current_chat.get("name"),
+            "id": current_chat.get("id"),
+            "unread": current_chat.get("unread", 0),
+            "last_msg_id": current_chat.get("last_msg_id")
+        },
+        "notif_enabled": terminal_config.get("notif_enabled", True)
+    }
+    msg_bytes = json.dumps(payload).encode("utf-8") + b"\n"
+    dead = set()
+    for writer in list(_ipc_clients):
+        try:
+            writer.write(msg_bytes)
+        except Exception:
+            dead.add(writer)
+    for writer in dead:
+        _ipc_clients.discard(writer)
+
 def print_tree_item(icon, action, target, items=None):
     """
     Format output terminal persis seperti antarmuka hi.png & hi2.png:
@@ -5488,16 +6309,33 @@ def print_tree_item(icon, action, target, items=None):
        └  Detail 1
        └  Detail 2
     """
-    print(f"{icon} \033[1m{action}\033[0m({target})")
+    lines = [f"{icon} \033[1m{action}\033[0m({target})"]
     if items is not None:
         if isinstance(items, str):
             items = [items]
         for it in items:
             for sub in str(it).splitlines():
-                print(f"   \033[90m└\033[0m  {sub}")
+                lines.append(f"   \033[90m└\033[0m  {sub}")
+    full_text = "\n".join(lines)
 
-def print_terminal_banner():
-    cols = shutil.get_terminal_size((80, 24)).columns
+    # 1. Selalu broadcast ke client attach IPC
+    broadcast_ipc_output(full_text)
+
+    # 2. Output lokal terminal / daemon
+    if is_systemd_service():
+        # Saat berjalan di systemd service: jangan kirim raw ANSI cursor / prompt '>' ke journald!
+        # Cukup cetak format log bersih agar journalctl dan status rapi tanpa blob data
+        clean_text = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', full_text)
+        logger.info(clean_text.replace('\n', ' | '))
+    else:
+        # Saat berjalan langsung di terminal / tmux
+        if HAS_PROMPT_TOOLKIT:
+            print_formatted_text(ANSI(full_text))
+        else:
+            sys.stdout.write(f"\r\033[K{full_text}\n\033[1;31m>\033[0m ")
+            sys.stdout.flush()
+
+def get_terminal_banner_text(cols=80):
     r_logo = [
         "  ▄██████▄  ",
         "  ██    ██  ",
@@ -5526,13 +6364,18 @@ def print_terminal_banner():
         "",
         ""
     ]
-    print()
+    out = [""]
     for logo, (r, g, b), info in zip(r_logo, colors, info_lines):
         colored_logo = f"\033[38;2;{r};{g};{b}m{logo}\033[0m"
-        print(f"{colored_logo}  {info}")
+        out.append(f"{colored_logo}  {info}")
 
     div_len = min(cols, 80)
-    print("\033[38;2;60;64;70m" + "─" * div_len + "\033[0m")
+    out.append("\033[38;2;60;64;70m" + "─" * div_len + "\033[0m")
+    return "\n".join(out)
+
+def print_terminal_banner():
+    cols = shutil.get_terminal_size((80, 24)).columns
+    print(get_terminal_banner_text(cols))
 
 def print_terminal_help():
     print_tree_item("\033[36m▼\033[0m", "Shortcuts", "Terminal Commands", [
@@ -5704,6 +6547,7 @@ async def open_group(target):
     current_chat["id"] = int(cid)
     current_chat["last_msg_id"] = None
     current_chat["unread"] = 0
+    broadcast_ipc_state()
     print_tree_item("\033[32m🟢\033[0m", "Open", f"{cname} · {cid}", "Connected. Ketik pesan untuk kirim, /read untuk riwayat, /close untuk keluar.")
 
     cid_str = str(cid)
@@ -5932,15 +6776,18 @@ async def _terminal_process_command(line):
         current_chat["id"] = None
         current_chat["last_msg_id"] = None
         current_chat["unread"] = 0
+        broadcast_ipc_state()
         print_tree_item("\033[33m🚪\033[0m", "Close", old_name, "Keluar dari chat aktif.")
     elif line.startswith(("/read", "/baca")):
         parts = line.split(" ", 1)
         limit_str = parts[1].strip() if len(parts) > 1 else "10"
         await terminal_read_messages(limit_str)
         current_chat["unread"] = 0
+        broadcast_ipc_state()
     elif line.startswith("/reply") or line.startswith(("/r ", "/r#")) or line == "/r":
         prefix_len = 6 if line.startswith("/reply") else 2
         await terminal_handle_reply(line[prefix_len:].strip())
+        broadcast_ipc_state()
     elif line.startswith(("/notif", "/mute", "/unmute")):
         parts = line.split()
         cmd = parts[0].lower()
@@ -5948,12 +6795,14 @@ async def _terminal_process_command(line):
 
         if cmd == "/mute" or sub == "off":
             terminal_config["notif_enabled"] = False
+            broadcast_ipc_state()
             print_tree_item("\033[33m🔕\033[0m", "Config", "Notifications", [
                 "Mode hening DIAKTIFKAN.",
                 "Ketik /read untuk membaca pesan kapan saja, atau /unmute untuk menyalakan kembali."
             ])
         elif cmd == "/unmute" or sub == "on":
             terminal_config["notif_enabled"] = True
+            broadcast_ipc_state()
             print_tree_item("\033[32m🔔\033[0m", "Config", "Notifications", "Notifikasi otomatis di terminal DIAKTIFKAN.")
         else:
             status_text = "AKTIF (Otomatis)" if terminal_config["notif_enabled"] else "NONAKTIF (Hening)"
@@ -5993,7 +6842,78 @@ async def _terminal_process_command(line):
             })
             current_chat["last_msg_id"] = sent_msg.id
 
+async def _handle_ipc_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    global _ipc_clients
+    _ipc_clients.add(writer)
+    try:
+        banner_text = get_terminal_banner_text()
+        init_payload = {
+            "type": "init",
+            "banner": banner_text,
+            "current_chat": {
+                "name": current_chat.get("name"),
+                "id": current_chat.get("id"),
+                "unread": current_chat.get("unread", 0),
+                "last_msg_id": current_chat.get("last_msg_id")
+            },
+            "notif_enabled": terminal_config.get("notif_enabled", True)
+        }
+        writer.write(json.dumps(init_payload).encode("utf-8") + b"\n")
+        await writer.drain()
+
+        while True:
+            line_bytes = await reader.readline()
+            if not line_bytes:
+                break
+            try:
+                data = json.loads(line_bytes.decode("utf-8", errors="replace").strip())
+            except Exception:
+                continue
+
+            msg_type = data.get("type")
+            if msg_type == "cmd":
+                cmd_line = data.get("line", "").strip()
+                if cmd_line:
+                    await _terminal_process_command(cmd_line)
+                    broadcast_ipc_state()
+            elif msg_type == "ping":
+                writer.write(json.dumps({"type": "pong"}).encode("utf-8") + b"\n")
+                await writer.drain()
+    except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
+        pass
+    finally:
+        _ipc_clients.discard(writer)
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+async def ipc_terminal_server():
+    """Menjalankan Unix Domain Socket Server agar konsol interaktif bisa di-attach kapan saja."""
+    if os.path.exists(IPC_SOCKET_PATH):
+        try:
+            os.remove(IPC_SOCKET_PATH)
+        except Exception:
+            pass
+
+    try:
+        server = await asyncio.start_unix_server(_handle_ipc_client, path=IPC_SOCKET_PATH)
+        try:
+            os.chmod(IPC_SOCKET_PATH, 0o666)
+        except Exception:
+            pass
+        logger.info(f"🔌 IPC Terminal Socket aktif di: {IPC_SOCKET_PATH}")
+        async with server:
+            await server.serve_forever()
+    except Exception as e:
+        logger.error(f"Gagal menjalankan IPC Terminal Socket di {IPC_SOCKET_PATH}: {e}")
+
 async def terminal_loop():
+    # Jika berjalan sebagai systemd service atau non-interactive shell, jangan jalankan input terminal lokal
+    if is_systemd_service() or not sys.stdin or not hasattr(sys.stdin, "isatty") or not sys.stdin.isatty():
+        return
+
     loop = asyncio.get_event_loop()
     print_terminal_banner()
 
@@ -6019,6 +6939,7 @@ async def terminal_loop():
                 if not line:
                     continue
                 await _terminal_process_command(line)
+                broadcast_ipc_state()
     else:
         prompt_str = "\033[1;31m>\033[0m "
         while True:
@@ -6036,6 +6957,7 @@ async def terminal_loop():
             if not line:
                 continue
             await _terminal_process_command(line)
+            broadcast_ipc_state()
 
 
 # --- [ MIRROR: /mirror <link>  ATAU  /mirror (reply ke file) -> gofile ] ---
@@ -6237,7 +7159,7 @@ async def download_social_media_for_snatch(url: str, download_folder: str) -> Li
             res = await scraper.download_post(url)
             if res.get("success") and res.get("data", {}).get("downloaded_files"):
                 files = res["data"]["downloaded_files"]
-        elif "instagram.com" in url:
+        elif any(k in url.lower() for k in ["instagram.com", "instagr.am", "ig.me", "ddinstagram.com"]):
             scraper = InstagramScraper(download_dir=download_folder, cookie_file=f"{DBBOT}cookies/ig.txt")
             res = await scraper.download_post(url)
             if res.get("success") and res.get("data", {}).get("downloaded_files"):
@@ -6590,6 +7512,162 @@ async def cb_snatch_cancel(event):
     SNATCH_SESSIONS.pop(session_id, None)
 
     await event.edit("❌ **Pemilihan stiker dibatalkan.**", buttons=None, parse_mode='md')
+
+
+# =====================================================================
+# --- [ FITUR QUOTATION CHAT TO STICKER (/qu) ] ---
+# =====================================================================
+
+@app.on(events.NewMessage(pattern=r"^[/!.]qu(?:@\w+)?(?:\s+([\s\S]*))?"))
+async def cmd_qu(event):
+    """
+    Perintah /qu untuk mengubah pesan obrolan (teks, stiker, balasan quote, avatar pengirim)
+    menjadi stiker WebP Telegram resmi ala Quotly dengan supersampling 2x (Ultra HD).
+    Mendukung:
+    - /qu (quote 1 pesan yang dibalas)
+    - /qu <jumlah> (quote 2 hingga 10 pesan sekaligus)
+    - /qu <teks> (quote dengan teks kustom)
+    - Quote stiker atau foto langsung (bukan sekadar teks [Stiker])
+    """
+    raw_arg = (event.pattern_match.group(1) or "").strip()
+    reply = await event.get_reply_message()
+
+    if not reply and not raw_arg:
+        guide = (
+            "💡 <b>Panduan Fitur Quote Chat ke Stiker (/qu)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Ubah pesan obrolan Telegram menjadi <b>stiker chat bubble keren</b> langsung di chat!\n\n"
+            "<b>📌 Cara Penggunaan:</b>\n"
+            "1. <b>Balas (reply) pesan siapa saja:</b>\n"
+            "   Balas chat dengan <code>/qu</code>\n"
+            "   (Mendukung teks, stiker langsung, dan foto di dalam bubble)\n\n"
+            "2. <b>Quote Banyak Pesan Sekaligus:</b>\n"
+            "   Balas pesan pertama dengan <code>/qu 2</code>, <code>/qu 3</code>, dst. (maksimal 10 pesan)\n\n"
+            "3. <b>Balas dengan teks kustom:</b>\n"
+            "   Balas pesan dengan <code>/qu &lt;teks baru&gt;</code>\n\n"
+            "4. <b>Quote pesan sendiri:</b>\n"
+            "   Ketik langsung <code>/qu &lt;teks&gt;</code> tanpa reply."
+        )
+        return await event.reply(guide, parse_mode='html')
+
+    status_msg = await event.reply("🎨 `Membuat stiker quotation HD...`", parse_mode='md')
+
+    try:
+        count = 1
+        custom_text = ""
+        parts = raw_arg.split(maxsplit=1)
+        if parts and parts[0].isdigit():
+            count = min(10, max(1, int(parts[0])))
+            if len(parts) > 1:
+                custom_text = parts[1].strip()
+        elif raw_arg:
+            custom_text = raw_arg
+
+        # Ambil pesan-pesan yang akan di-quote (gunakan get_messages by IDs agar tidak memicu GetHistoryRequest bot restriction)
+        raw_msgs = []
+        if reply and count > 1:
+            try:
+                candidate_ids = list(range(reply.id, min(event.id, reply.id + count + 8)))
+                fetched = await app.get_messages(event.chat_id, ids=candidate_ids)
+                if fetched:
+                    if not isinstance(fetched, list):
+                        fetched = [fetched]
+                    raw_msgs = [m for m in fetched if m and m.id < event.id and not getattr(m, 'action', None)][:count]
+            except Exception as fetch_err:
+                logger.warning(f"[cmd_qu] Gagal get_messages by IDs: {fetch_err}, fallback ke reply")
+            if not raw_msgs:
+                raw_msgs = [reply]
+        elif reply:
+            raw_msgs = [reply]
+        else:
+            raw_msgs = [event]
+
+        quote_msgs = []
+        avatar_cache = {}
+
+        for idx, m in enumerate(raw_msgs):
+            sender = await m.get_sender()
+            first_name = (getattr(sender, 'first_name', '') or "").strip()
+            last_name = (getattr(sender, 'last_name', '') or "").strip()
+            full_name = f"{first_name} {last_name}".strip()
+            sender_name = full_name or getattr(sender, 'title', '') or getattr(sender, 'username', '') or "Telegram User"
+            user_id = m.sender_id or 0
+
+            # Ambil avatar pengirim (gunakan cache agar efisien)
+            if user_id not in avatar_cache:
+                try:
+                    av_out = io.BytesIO()
+                    dl_res = await app.download_profile_photo(sender, file=av_out)
+                    avatar_cache[user_id] = av_out.getvalue() if dl_res else None
+                except Exception:
+                    avatar_cache[user_id] = None
+            avatar_bytes = avatar_cache.get(user_id)
+
+            # Ambil media jika pesan berisi stiker atau foto
+            media_bytes = None
+            is_media_msg = bool(m.sticker or getattr(m, 'photo', None))
+            if is_media_msg:
+                try:
+                    med_buf = io.BytesIO()
+                    if (getattr(m, 'file', None) and getattr(m.file, 'ext', '') == '.tgs' or
+                            getattr(m, 'sticker', None) and getattr(m.document, 'mime_type', '') == 'application/x-tgsticker'):
+                        dl_res = await app.download_media(m, file=med_buf, thumb=-1)
+                    else:
+                        dl_res = await app.download_media(m, file=med_buf)
+                    if dl_res:
+                        media_bytes = med_buf.getvalue()
+                except Exception as med_err:
+                    logger.debug(f"[cmd_qu] Gagal download media: {med_err}")
+
+            # Teks pesan
+            if custom_text and len(raw_msgs) == 1:
+                text = custom_text
+            else:
+                text = m.text or getattr(m, 'message', '') or ""
+
+            # Balasan pesan (reply quote preview)
+            reply_sender_name = None
+            reply_snippet = None
+            if m.is_reply:
+                try:
+                    inner_reply = await m.get_reply_message()
+                    if inner_reply:
+                        inner_sender = await inner_reply.get_sender()
+                        if inner_sender:
+                            i_first = getattr(inner_sender, 'first_name', '') or ''
+                            i_last = getattr(inner_sender, 'last_name', '') or ''
+                            reply_sender_name = f"{i_first} {i_last}".strip() or getattr(inner_sender, 'title', '') or getattr(inner_sender, 'username', '') or "User"
+                        reply_snippet = inner_reply.text or getattr(inner_reply, 'message', '') or ("[Stiker]" if getattr(inner_reply, 'sticker', None) else "[Media]")
+                except Exception:
+                    pass
+
+            quote_msgs.append({
+                "sender_name": sender_name,
+                "user_id": user_id,
+                "text": text,
+                "avatar_bytes": avatar_bytes,
+                "media_bytes": media_bytes,
+                "reply_sender": reply_sender_name,
+                "reply_text": reply_snippet
+            })
+
+        # Render stiker quotation HD dengan supersampling 2x
+        sticker_webp = render_multi_quote_bubble(quote_msgs)
+
+        sticker_file = io.BytesIO(sticker_webp)
+        sticker_file.name = "quote.webp"
+
+        await app.send_file(
+            event.chat_id,
+            file=sticker_file,
+            attributes=[DocumentAttributeSticker(alt="💬", stickerset=InputStickerSetEmpty())],
+            reply_to=raw_msgs[0].id
+        )
+        await status_msg.delete()
+
+    except Exception as e:
+        logger.error(f"[cmd_qu] Error: {e}", exc_info=True)
+        await status_msg.edit(f"❌ **Gagal membuat stiker quotation:**\n`{str(e)[:200]}`", parse_mode='md')
 
 
 # =====================================================================
@@ -7034,6 +8112,7 @@ if __name__ == "__main__":
         pass
 
     app.loop.create_task(prayer_reminder_loop())
+    app.loop.create_task(ipc_terminal_server())
     app.loop.create_task(terminal_loop())
     app.loop.create_task(check_restart_notification())
     app.loop.create_task(verify_timeout_loop(app, load_db, save_db, DB_VERIFY_PENDING))

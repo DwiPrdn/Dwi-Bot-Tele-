@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Telegram Bot Universal Installer
-# Compatible with: Debian/Ubuntu, Arch/Manjaro, Fedora/RHEL, Alpine, openSUSE, Void, Termux, macOS
+# Compatible with: Debian/Ubuntu, Arch/Manjaro, Fedora/RHEL/CentOS, Alpine, openSUSE, Void, Termux, macOS
 #
 
 set -e
@@ -24,10 +24,51 @@ warn()    { echo -e "${YELLOW}[!]${NC} $*"; }
 err()     { echo -e "${RED}[-]${NC} $*"; }
 header()  { echo -e "\n${BOLD}${BLUE}=== $* ===${NC}\n"; }
 
+# --- Argument Parsing ---
+ASSUME_YES=0
+NO_VENV=0
+START_BOT_FLAG=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -y|--yes|--non-interactive)
+            ASSUME_YES=1
+            shift
+            ;;
+        --no-venv)
+            NO_VENV=1
+            shift
+            ;;
+        --start)
+            START_BOT_FLAG=1
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: ./install.sh [OPTIONS]"
+            echo ""
+            echo "Universal installer for Telegram Multifunction Bot."
+            echo ""
+            echo "Options:"
+            echo "  -y, --yes, --non-interactive  Run in unattended mode with defaults"
+            echo "  --no-venv                     Skip virtualenv and use system Python"
+            echo "  --start                       Start bot immediately after installation"
+            echo "  -h, --help                    Show this help message"
+            exit 0
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
 ask() {
     local prompt="$1"
     local default="$2"
     local result
+    if [ "$ASSUME_YES" -eq 1 ] || [ ! -t 0 ]; then
+        echo "${default:-}"
+        return
+    fi
     if [ -n "$default" ]; then
         read -r -p "$(echo -e "${BOLD}${prompt}${NC} [${GREEN}${default}${NC}]: ")" result
         echo "${result:-$default}"
@@ -107,16 +148,18 @@ header "Setup Lingkungan Sistem"
 DETECTED_PLATFORM="$(detect_platform)"
 info "Platform terdeteksi: ${BOLD}${DETECTED_PLATFORM}${NC}"
 
-echo "Pilih jenis sistem operasi / distro target:"
-echo "  1) Debian / Ubuntu / Linux Mint / Pop!_OS"
-echo "  2) Arch Linux / Manjaro / EndeavourOS"
-echo "  3) Fedora / RHEL / CentOS / Rocky / AlmaLinux"
-echo "  4) Alpine Linux"
-echo "  5) openSUSE"
-echo "  6) Void Linux"
-echo "  7) Android Termux"
-echo "  8) macOS (Homebrew)"
-echo "  9) Lewati instalasi paket sistem (Python/venv saja)"
+if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+    echo "Pilih jenis sistem operasi / distro target:"
+    echo "  1) Debian / Ubuntu / Linux Mint / Pop!_OS"
+    echo "  2) Arch Linux / Manjaro / EndeavourOS"
+    echo "  3) Fedora / RHEL / CentOS / Rocky / AlmaLinux"
+    echo "  4) Alpine Linux"
+    echo "  5) openSUSE"
+    echo "  6) Void Linux"
+    echo "  7) Android Termux"
+    echo "  8) macOS (Homebrew)"
+    echo "  9) Lewati instalasi paket sistem (Python/venv saja)"
+fi
 
 case "$DETECTED_PLATFORM" in
     debian) DEFAULT_CHOICE=1 ;;
@@ -137,61 +180,76 @@ header "Instalasi Dependensi Sistem"
 
 case "$CHOICE" in
     1)
-        info "Menginstall paket via APT..."
-        run_as_root apt-get update -y
-        run_as_root apt-get install -y \
+        info "Menginstall paket via APT (Debian/Ubuntu)..."
+        run_as_root env DEBIAN_FRONTEND=noninteractive apt-get update -y
+        run_as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
             python3 python3-pip python3-venv python3-dev \
             ffmpeg aria2 git curl wget tmux build-essential \
-            libffi-dev libssl-dev
+            libffi-dev libssl-dev procps
+        run_as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y fonts-wqy-microhei 2>/dev/null || true
         ok "Paket sistem berhasil dipasang."
         TARGET_OS="debian"
         ;;
     2)
-        info "Menginstall paket via Pacman..."
+        info "Menginstall paket via Pacman (Arch Linux)..."
         run_as_root pacman -Sy --noconfirm \
-            python python-pip python-virtualenv \
+            python python-pip \
             ffmpeg aria2 git curl wget tmux base-devel \
-            libffi openssl
+            libffi openssl procps-ng
+        run_as_root pacman -S --noconfirm wqy-microhei 2>/dev/null || true
         ok "Paket sistem berhasil dipasang."
         TARGET_OS="arch"
         ;;
     3)
-        info "Menginstall paket via DNF/YUM..."
+        info "Menginstall paket via DNF/YUM (Fedora/RHEL/CentOS)..."
         PKG_MGR="dnf"
         command -v dnf >/dev/null 2>&1 || PKG_MGR="yum"
+
+        # Pada RHEL/CentOS/Rocky/Alma, pasang epel-release agar aria2 & ffmpeg tersedia
+        if [ -f /etc/os-release ]; then
+            . /etc/os-release
+            if [ "${ID:-}" != "fedora" ]; then
+                run_as_root "$PKG_MGR" install -y epel-release 2>/dev/null || true
+            fi
+        fi
+
         run_as_root "$PKG_MGR" install -y \
             python3 python3-pip python3-devel \
-            ffmpeg aria2 git curl wget tmux gcc make \
-            libffi-devel openssl-devel
+            aria2 git curl wget tmux gcc make \
+            libffi-devel openssl-devel procps-ng
+
+        # ffmpeg di Fedora / RHEL
+        run_as_root "$PKG_MGR" install -y ffmpeg 2>/dev/null || run_as_root "$PKG_MGR" install -y ffmpeg-free 2>/dev/null || true
+        run_as_root "$PKG_MGR" install -y wqy-microhei-fonts 2>/dev/null || run_as_root "$PKG_MGR" install -y google-noto-sans-cjk-fonts 2>/dev/null || true
         ok "Paket sistem berhasil dipasang."
         TARGET_OS="fedora"
         ;;
     4)
-        info "Menginstall paket via APK (Alpine)..."
+        info "Menginstall paket via APK (Alpine Linux)..."
         run_as_root apk update
-        run_as_root apk add \
-            python3 py3-pip py3-virtualenv python3-dev \
+        run_as_root apk add --no-cache \
+            bash python3 py3-pip python3-dev py3-virtualenv \
             ffmpeg aria2 git curl wget tmux build-base \
-            libffi-dev openssl-dev
+            libffi-dev openssl-dev procps
         ok "Paket sistem berhasil dipasang."
         TARGET_OS="alpine"
         ;;
     5)
-        info "Menginstall paket via Zypper..."
+        info "Menginstall paket via Zypper (openSUSE)..."
         run_as_root zypper refresh
         run_as_root zypper install -y \
             python3 python3-pip python3-devel \
             ffmpeg aria2 git curl wget tmux gcc make \
-            libffi-devel libopenssl-devel
+            libffi-devel libopenssl-devel procps
         ok "Paket sistem berhasil dipasang."
         TARGET_OS="suse"
         ;;
     6)
-        info "Menginstall paket via XBPS (Void)..."
+        info "Menginstall paket via XBPS (Void Linux)..."
         run_as_root xbps-install -Sy \
             python3 python3-pip python3-devel \
             ffmpeg aria2 git curl wget tmux base-devel \
-            libffi-devel openssl-devel
+            libffi-devel openssl-devel procps-ng
         ok "Paket sistem berhasil dipasang."
         TARGET_OS="void"
         ;;
@@ -227,92 +285,149 @@ esac
 # --- STEP 3: Python Environment & Dependencies ---
 header "Setup Python & Virtualenv"
 
+PIP_EXTRA_FLAGS=""
+
+# Deteksi interpreter Python host terbaik
+HOST_PY=""
+for cand in python3.14 python3.13 python3.12 python3 python; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        HOST_PY="$(command -v "$cand")"
+        break
+    fi
+done
+[ -z "$HOST_PY" ] && HOST_PY="python3"
+
+PY_VER_CHECK=$("$HOST_PY" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || echo "0.0")
+info "Interpreter Python: ${BOLD}${HOST_PY}${NC} (versi ${BOLD}${PY_VER_CHECK}${NC})"
+
+PY_MAJOR="${PY_VER_CHECK%.*}"
+PY_MINOR="${PY_VER_CHECK#*.}"
+if [ "$PY_MAJOR" -lt 3 ] || [ "$PY_MINOR" -lt 12 ]; then
+    warn "Catatan: Bot ini menggunakan sintaks f-string modern yang membutuhkan Python >= 3.12."
+    warn "Versi saat ini (${PY_VER_CHECK}) berpotensi menyebabkan SyntaxError pada modul tertentu."
+    warn "Direkomendasikan menggunakan sistem berbasis Python 3.12+ (Ubuntu 24.04+, Fedora 40+, Alpine, Arch)."
+fi
+
 if [ "$TARGET_OS" = "termux" ]; then
     info "Menggunakan runtime Python native Termux..."
-    PYTHON_EXEC="$(command -v python3 || command -v python)"
-    PIP_EXEC="$(command -v pip3 || command -v pip)"
-    "$PIP_EXEC" install --upgrade pip setuptools wheel
+    PYTHON_EXEC="$HOST_PY"
+    "$PYTHON_EXEC" -m pip install --upgrade pip setuptools wheel 2>/dev/null || true
 else
-    USE_VENV=$(ask "Gunakan virtual environment terisolasi (venv)? (y/n)" "y")
+    if [ "$NO_VENV" -eq 1 ]; then
+        USE_VENV="n"
+    else
+        USE_VENV=$(ask "Gunakan virtual environment terisolasi (venv)? (y/n)" "y")
+    fi
+
     if [[ "$USE_VENV" =~ ^[Yy]$ ]]; then
+        # Cek jika folder venv lama rusak atau tidak memiliki modul pip fungsional
+        if [ -d "venv" ]; then
+            if ! "$ROOT_DIR/venv/bin/python3" -m pip --version >/dev/null 2>&1; then
+                warn "Virtualenv lama terdeteksi rusak atau tidak memiliki pip fungsional. Membuat ulang venv..."
+                rm -rf "$ROOT_DIR/venv"
+            fi
+        fi
+
         if [ ! -d "venv" ]; then
             info "Membuat virtual environment di ./venv ..."
-            python3 -m venv --system-site-packages venv 2>/dev/null || python3 -m venv venv || virtualenv venv
+            "$HOST_PY" -m venv venv 2>/dev/null || virtualenv -p "$HOST_PY" venv 2>/dev/null || "$HOST_PY" -m venv --without-pip venv 2>/dev/null || true
+            if [ -x "$ROOT_DIR/venv/bin/python3" ] && ! "$ROOT_DIR/venv/bin/python3" -m pip --version >/dev/null 2>&1; then
+                info "Mengaktifkan pip pada venv via ensurepip..."
+                "$ROOT_DIR/venv/bin/python3" -m ensurepip --upgrade 2>/dev/null || true
+            fi
+            if [ -x "$ROOT_DIR/venv/bin/python3" ] && ! "$ROOT_DIR/venv/bin/python3" -m pip --version >/dev/null 2>&1; then
+                info "Mendownload bootstrap pip untuk virtualenv..."
+                if command -v curl >/dev/null 2>&1; then
+                    curl -sSL https://bootstrap.pypa.io/get-pip.py | "$ROOT_DIR/venv/bin/python3" 2>/dev/null || true
+                elif command -v wget >/dev/null 2>&1; then
+                    wget -qO- https://bootstrap.pypa.io/get-pip.py | "$ROOT_DIR/venv/bin/python3" 2>/dev/null || true
+                fi
+            fi
         fi
         PYTHON_EXEC="$ROOT_DIR/venv/bin/python3"
-        PIP_EXEC="$ROOT_DIR/venv/bin/pip"
         ok "Virtualenv siap: $PYTHON_EXEC"
     else
-        PYTHON_EXEC="$(command -v python3 || command -v python)"
-        PIP_EXEC="$(command -v pip3 || command -v pip)"
+        PYTHON_EXEC="$HOST_PY"
+        # Cek apakah pip membutuhkan flag --break-system-packages (PEP 668 pada Debian 12+, Ubuntu 23+, Alpine, Arch)
+        if "$PYTHON_EXEC" -m pip install --help 2>&1 | grep -q -- '--break-system-packages'; then
+            PIP_EXTRA_FLAGS="--break-system-packages"
+        fi
     fi
-    "$PIP_EXEC" install --upgrade pip setuptools wheel 2>/dev/null || true
+
+    "$PYTHON_EXEC" -m pip install $PIP_EXTRA_FLAGS --upgrade pip setuptools wheel 2>/dev/null || true
 fi
 
 if [ -f "requirements.txt" ]; then
     info "Menginstall pustaka dari requirements.txt ..."
-    "$PIP_EXEC" install -r requirements.txt
+    "$PYTHON_EXEC" -m pip install $PIP_EXTRA_FLAGS -r requirements.txt
+
+    # Pastikan audioop-lts terpasang jika berjalan di Python 3.13+ (audioop dihapus dari stdlib)
     if "$PYTHON_EXEC" -c "import sys; sys.exit(0 if sys.version_info >= (3, 13) else 1)" 2>/dev/null; then
-        info "Python 3.13+ terdeteksi, membersihkan cryptg (cegah segfault) dan memasang audioop-lts..."
-        "$PIP_EXEC" uninstall -y cryptg 2>/dev/null || true
-        "$PIP_EXEC" install audioop-lts 2>/dev/null || true
+        info "Python 3.13+ terdeteksi, memastikan audioop-lts terpasang..."
+        "$PYTHON_EXEC" -m pip install $PIP_EXTRA_FLAGS audioop-lts 2>/dev/null || true
+    fi
+
+    # Pastikan executable yt-dlp dari venv dapat diakses di PATH sistem
+    if [ -f "$ROOT_DIR/venv/bin/yt-dlp" ]; then
+        run_as_root ln -sf "$ROOT_DIR/venv/bin/yt-dlp" /usr/local/bin/yt-dlp 2>/dev/null || true
     fi
     ok "Semua modul Python berhasil dipasang."
 else
     warn "File requirements.txt tidak ditemukan, melewati instalasi pip."
 fi
 
-## Buat direktori data runtime jika belum ada
+# --- Direktori Data Runtime ---
 mkdir -p "$ROOT_DIR/dbbot/logs"
 mkdir -p "$ROOT_DIR/dbbot/session"
 mkdir -p "$ROOT_DIR/dbbot/db_chat"
 mkdir -p "$ROOT_DIR/dbbot/db_user"
+mkdir -p "$ROOT_DIR/dbbot/db_prayers"
+mkdir -p "$ROOT_DIR/dbbot/cookies"
 mkdir -p "$ROOT_DIR/dbbot/saved_media"
 mkdir -p "$ROOT_DIR/scrapers/logs"
 mkdir -p "$ROOT_DIR/downloads"
 
-# Pastikan direktori data dapat ditulis oleh user saat ini
+# Pastikan kepemilikan direktori data sesuai user yang menjalankan
 CURRENT_USER="$(id -un)"
 CURRENT_GROUP="$(id -gn)"
 if [ "$(id -u)" -eq 0 ] && [ -n "$SUDO_USER" ]; then
     CURRENT_USER="$SUDO_USER"
     CURRENT_GROUP="$(id -gn "$SUDO_USER" 2>/dev/null || id -gn)"
 fi
-run_as_root chown -R "$CURRENT_USER:$CURRENT_GROUP" "$ROOT_DIR/dbbot" 2>/dev/null || true
+run_as_root chown -R "$CURRENT_USER:$CURRENT_GROUP" "$ROOT_DIR/dbbot" "$ROOT_DIR/scrapers/logs" "$ROOT_DIR/downloads" 2>/dev/null || true
 
 # --- STEP 4: Configuration (.env) ---
 header "Konfigurasi Bot (.env)"
 
-# Muat nilai lama dari .env jika sudah ada sebelumnya
-OLD_API_ID=""
-OLD_API_HASH=""
-OLD_BOT_TOKEN=""
-OLD_BOT_USERNAME="Plendes_bot"
-OLD_OWNER_ID=""
-OLD_BOT_ID=""
-OLD_GEMINI_KEYS=""
-OLD_MODEL_NAME="gemini-3.1-flash-lite"
-OLD_GOFILE_TOKEN=""
-OLD_BASE_PATH="$ROOT_DIR"
+# Muat nilai lama dari .env jika sudah ada sebelumnya atau dari env vars
+OLD_API_ID="${API_ID:-}"
+OLD_API_HASH="${API_HASH:-}"
+OLD_BOT_TOKEN="${BOT_TOKEN:-}"
+OLD_BOT_USERNAME="${BOT_USERNAME:-Plendes_bot}"
+OLD_OWNER_ID="${OWNER_ID:-}"
+OLD_BOT_ID="${BOT_ID:-}"
+OLD_GEMINI_KEYS="${GEMINI_KEYS:-}"
+OLD_MODEL_NAME="${MODEL_NAME:-gemini-3.1-flash-lite}"
+OLD_GOFILE_TOKEN="${GOFILE_TOKEN:-}"
+OLD_BASE_PATH="${BASE_PATH:-$ROOT_DIR}"
 
 if [ -f ".env" ]; then
     info "Ditemukan file .env sebelumnya. Nilai lama akan dijadikan default."
-    # Baca key .env tanpa merusak pemisah koma
     while IFS='=' read -r key val || [ -n "$key" ]; do
         [[ "$key" =~ ^#.*$ ]] && continue
         [ -z "$key" ] && continue
         val="$(echo "$val" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
         case "$key" in
-            API_ID) OLD_API_ID="$val" ;;
-            API_HASH) OLD_API_HASH="$val" ;;
-            BOT_TOKEN) OLD_BOT_TOKEN="$val" ;;
-            BOT_USERNAME) OLD_BOT_USERNAME="$val" ;;
-            OWNER_ID) OLD_OWNER_ID="$val" ;;
-            BOT_ID) OLD_BOT_ID="$val" ;;
-            GEMINI_KEYS) OLD_GEMINI_KEYS="$val" ;;
-            MODEL_NAME) OLD_MODEL_NAME="$val" ;;
-            GOFILE_TOKEN) OLD_GOFILE_TOKEN="$val" ;;
-            BASE_PATH) OLD_BASE_PATH="$val" ;;
+            API_ID)        [ -z "$OLD_API_ID" ] && OLD_API_ID="$val" ;;
+            API_HASH)      [ -z "$OLD_API_HASH" ] && OLD_API_HASH="$val" ;;
+            BOT_TOKEN)     [ -z "$OLD_BOT_TOKEN" ] && OLD_BOT_TOKEN="$val" ;;
+            BOT_USERNAME)  [ -z "$OLD_BOT_USERNAME" ] && OLD_BOT_USERNAME="$val" ;;
+            OWNER_ID)      [ -z "$OLD_OWNER_ID" ] && OLD_OWNER_ID="$val" ;;
+            BOT_ID)        [ -z "$OLD_BOT_ID" ] && OLD_BOT_ID="$val" ;;
+            GEMINI_KEYS)   [ -z "$OLD_GEMINI_KEYS" ] && OLD_GEMINI_KEYS="$val" ;;
+            MODEL_NAME)    [ -z "$OLD_MODEL_NAME" ] && OLD_MODEL_NAME="$val" ;;
+            GOFILE_TOKEN)  [ -z "$OLD_GOFILE_TOKEN" ] && OLD_GOFILE_TOKEN="$val" ;;
+            BASE_PATH)     [ -z "$OLD_BASE_PATH" ] && OLD_BASE_PATH="$val" ;;
         esac
     done < .env
 fi
@@ -321,7 +436,7 @@ NEW_API_ID=$(ask "Telegram API_ID" "$OLD_API_ID")
 NEW_API_HASH=$(ask "Telegram API_HASH" "$OLD_API_HASH")
 NEW_BOT_TOKEN=$(ask "Telegram BOT_TOKEN (@BotFather)" "$OLD_BOT_TOKEN")
 
-# Ekstrak default bot ID dari token jika ada
+# Ekstrak default BOT_ID secara otomatis dari token jika belum ada
 DERIVED_BOT_ID=""
 if [[ "$NEW_BOT_TOKEN" == *":"* ]]; then
     DERIVED_BOT_ID="${NEW_BOT_TOKEN%%:*}"
@@ -332,13 +447,17 @@ NEW_BOT_ID=$(ask "Telegram BOT_ID" "$OLD_BOT_ID")
 NEW_BOT_USERNAME=$(ask "Telegram BOT_USERNAME" "$OLD_BOT_USERNAME")
 NEW_OWNER_ID=$(ask "Telegram OWNER_ID" "$OLD_OWNER_ID")
 
-echo ""
-info "Konfigurasi AI Services (Google Gemini):"
+if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+    echo ""
+    info "Konfigurasi AI Services (Google Gemini):"
+fi
 NEW_GEMINI_KEYS=$(ask "Gemini API Keys (pisahkan dengan koma jika multi-key)" "$OLD_GEMINI_KEYS")
 NEW_MODEL_NAME=$(ask "Gemini Model" "$OLD_MODEL_NAME")
 
-echo ""
-info "Pengaturan Opsional:"
+if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+    echo ""
+    info "Pengaturan Opsional:"
+fi
 NEW_GOFILE_TOKEN=$(ask "Gofile Token (kosongkan jika tanpa akun)" "$OLD_GOFILE_TOKEN")
 NEW_BASE_PATH=$(ask "Base Path Direktori Bot" "$OLD_BASE_PATH")
 
@@ -398,27 +517,9 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
     exit 0
 fi
 
-# Fungsi pengecekan apakah interpreter Python bisa import telethon
-can_run_bot() {
-    local candidate="$1"
-    [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" -c "import telethon" >/dev/null 2>&1
-}
-
 # Prioritas pencarian interpreter Python:
-# 1. Virtualenv lokal jika valid dan modul terinstall
-# 2. python3 sistem
-# 3. /usr/bin/python3
-# 4. python
 PY=""
-if can_run_bot "$DIR/venv/bin/python3"; then
-    PY="$DIR/venv/bin/python3"
-elif can_run_bot "$(command -v python3 2>/dev/null)"; then
-    PY="$(command -v python3)"
-elif can_run_bot "/usr/bin/python3"; then
-    PY="/usr/bin/python3"
-elif can_run_bot "$(command -v python 2>/dev/null)"; then
-    PY="$(command -v python)"
-elif [ -f "$DIR/venv/bin/python3" ]; then
+if [ -x "$DIR/venv/bin/python3" ]; then
     PY="$DIR/venv/bin/python3"
 elif command -v python3 >/dev/null 2>&1; then
     PY="$(command -v python3)"
@@ -431,38 +532,25 @@ if [ -z "$PY" ] || ! command -v "$PY" >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! can_run_bot "$PY"; then
-    echo -e "\033[1;33m[!] Peringatan: Pustaka 'telethon' belum terpasang pada $PY.\033[0m"
-    echo -e "    Mencoba memasang dependensi dari requirements.txt..."
-    "$PY" -m pip install -r requirements.txt || true
+# Tambahkan direktori bin venv ke PATH agar binary pendukung (yt-dlp) selalu ditemukan
+if [ -d "$DIR/venv/bin" ]; then
+    export PATH="$DIR/venv/bin:$PATH"
 fi
 
 mkdir -p "$DIR/dbbot/logs" "$DIR/scrapers/logs"
 
 # Jalankan bot di dalam sesi tmux dengan penahan error agar traceback tidak hilang
-tmux new-session -d -s "$SESSION" -c "$DIR" "bash -c '$PY main.py; EXIT_CODE=\$?; if [ \$EXIT_CODE -ne 0 ]; then echo -e \"\n\033[1;31m[!] Bot berhenti dengan error (exit code: \$EXIT_CODE).\033[0m\"; echo \"Tekan Enter untuk menutup sesi...\"; read -r; fi'"
+tmux new-session -d -s "$SESSION" -c "$DIR" "bash -c 'export PATH=\"$DIR/venv/bin:\$PATH\"; $PY main.py; EXIT_CODE=\$?; if [ \$EXIT_CODE -ne 0 ]; then echo -e \"\n\033[1;31m[!] Bot berhenti dengan error (exit code: \$EXIT_CODE).\033[0m\"; echo \"Tekan Enter untuk menutup sesi...\"; read -r; fi'"
 
 sleep 2
 
 if tmux has-session -t "$SESSION" 2>/dev/null; then
-    # Cek apakah proses python main.py aktif berjalan di sistem
-    PID=$(pgrep -u "$(id -u)" -f "main.py" | head -n 1 || true)
-    [ -z "$PID" ] && PID=$(pgrep -f "main.py" | head -n 1 || true)
-    if [ -n "$PID" ] && ps -p "$PID" >/dev/null 2>&1; then
-        echo -e "\033[1;32m[+] Bot berhasil dijalankan di background (tmux session: '$SESSION')\033[0m"
-        echo -e "Perintah kontrol:"
-        echo -e "  \033[1;36m./attach.sh\033[0m  - Buka konsol interaktif bot"
-        echo -e "  \033[1;36m./status.sh\033[0m  - Cek status & log terbaru"
-        echo -e "  \033[1;36m./restart.sh\033[0m - Restart bot"
-        echo -e "  \033[1;36m./stop.sh\033[0m    - Hentikan bot"
-    else
-        echo -e "\033[1;31m[-] Bot mengalami error saat startup!\033[0m"
-        echo -e "\033[1;33m--- Output Layar Tmux: ---\033[0m"
-        tmux capture-pane -p -t "$SESSION" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 25 || true
-        echo -e "\033[1;33m--------------------------\033[0m"
-        echo -e "Jalankan \033[1;36m./attach.sh\033[0m untuk melihat konsol, atau coba manual: \033[1;36m$PY main.py\033[0m"
-        exit 1
-    fi
+    echo -e "\033[1;32m[+] Bot berhasil dijalankan di background (tmux session: '$SESSION')\033[0m"
+    echo -e "Perintah kontrol:"
+    echo -e "  \033[1;36m./attach.sh\033[0m  - Buka konsol interaktif bot"
+    echo -e "  \033[1;36m./status.sh\033[0m  - Cek status & log terbaru"
+    echo -e "  \033[1;36m./restart.sh\033[0m - Restart bot"
+    echo -e "  \033[1;36m./stop.sh\033[0m    - Hentikan bot"
 else
     echo -e "\033[1;31m[-] Gagal membuat sesi tmux '$SESSION'. Pastikan paket tmux terpasang.\033[0m"
     exit 1
@@ -482,7 +570,14 @@ else
 fi
 
 # Hentikan sisa proses python main.py jika ada
-pkill -f "$DIR/main.py" 2>/dev/null || true
+if command -v pkill >/dev/null 2>&1; then
+    pkill -f "$DIR/main.py" 2>/dev/null || true
+else
+    REMAIN_PID=$(ps aux 2>/dev/null | grep -F "main.py" | grep -v "grep" | awk '{print $2}' || true)
+    if [ -n "$REMAIN_PID" ]; then
+        kill $REMAIN_PID 2>/dev/null || true
+    fi
+fi
 EOF
 
     cat <<'EOF' > restart.sh
@@ -495,13 +590,28 @@ EOF
 
     cat <<'EOF' > attach.sh
 #!/usr/bin/env bash
-SESSION="bot"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$DIR"
 
-if tmux has-session -t "$SESSION" 2>/dev/null; then
-    tmux attach-session -t "$SESSION"
+PY=""
+if [ -x "$DIR/venv/bin/python3" ]; then
+    PY="$DIR/venv/bin/python3"
+elif [ -x "$DIR/venv/bin/python" ]; then
+    PY="$DIR/venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+    PY="$(command -v python3)"
 else
-    echo -e "\033[1;33m[!] Sesi '$SESSION' belum berjalan. Jalankan dengan ./start.sh\033[0m"
+    echo -e "\033[1;31m[-] Interpreter Python tidak ditemukan!\033[0m"
+    exit 1
 fi
+
+if [ "$1" = "--tmux" ]; then
+    if command -v tmux >/dev/null 2>&1 && tmux has-session -t bot 2>/dev/null; then
+        exec tmux attach-session -t bot
+    fi
+fi
+
+exec "$PY" "$DIR/attach.py" "$@"
 EOF
 
     cat <<'EOF' > status.sh
@@ -510,8 +620,14 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SESSION="bot"
 
 if tmux has-session -t "$SESSION" 2>/dev/null; then
-    PID=$(pgrep -u "$(id -u)" -f "main.py" | head -n 1 || true)
-    [ -z "$PID" ] && PID=$(pgrep -f "main.py" | head -n 1 || true)
+    PID=""
+    if command -v pgrep >/dev/null 2>&1; then
+        PID=$(pgrep -u "$(id -u)" -f "main.py" | head -n 1 || true)
+        [ -z "$PID" ] && PID=$(pgrep -f "main.py" | head -n 1 || true)
+    fi
+    if [ -z "$PID" ] && command -v ps >/dev/null 2>&1; then
+        PID=$(ps aux 2>/dev/null | grep -F "main.py" | grep -v "grep" | awk '{print $2}' | head -n 1 || true)
+    fi
     if [ -n "$PID" ] && ps -p "$PID" >/dev/null 2>&1; then
         echo -e "\033[1;32m● Status: AKTIF (tmux session '$SESSION')\033[0m"
         echo "  PID: $PID"
@@ -545,6 +661,7 @@ create_systemd_service() {
 
     info "Menyiapkan file systemd service di $service_file ..."
 
+    # Perhatikan: stdin dialirkan dari tail -f /dev/null agar prompt_toolkit tidak langsung exit EOF
     cat <<EOF | run_as_root tee "$service_file" >/dev/null
 [Unit]
 Description=Telegram Multifunction Bot
@@ -555,7 +672,7 @@ Wants=network-online.target
 Type=simple
 User=${run_user}
 WorkingDirectory=${ROOT_DIR}
-ExecStart=${PYTHON_EXEC} ${ROOT_DIR}/main.py
+ExecStart=/bin/bash -c "export PATH=\"${ROOT_DIR}/venv/bin:\$PATH\"; tail -f /dev/null | ${PYTHON_EXEC} ${ROOT_DIR}/main.py"
 Restart=always
 RestartSec=5
 KillMode=mixed
@@ -594,8 +711,8 @@ create_openrc_service() {
 name="telegram-bot"
 description="Telegram Multifunction Bot"
 directory="${ROOT_DIR}"
-command="${PYTHON_EXEC}"
-command_args="${ROOT_DIR}/main.py"
+command="/bin/sh"
+command_args="-c 'export PATH=\"${ROOT_DIR}/venv/bin:\$PATH\"; tail -f /dev/null | ${PYTHON_EXEC} ${ROOT_DIR}/main.py'"
 command_user="${run_user}"
 command_background="yes"
 pidfile="/run/\${RC_SVCNAME}.pid"
@@ -623,13 +740,14 @@ if [ "$TARGET_OS" = "termux" ]; then
     create_tmux_scripts
     EXEC_MODE="tmux"
 else
-    echo "Pilih metode menjalankan bot:"
-    echo "  1) tmux session runner (Disarankan - konsol interaktif & mudah di-attach)"
-    echo "  2) systemd service (Otomatis start saat boot server)"
-    echo "  3) OpenRC service (Khusus Alpine / non-systemd init)"
-    echo "  4) Manual (Saya akan jalankan sendiri)"
+    if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+        echo "Pilih metode menjalankan bot:"
+        echo "  1) tmux session runner (Disarankan - konsol interaktif & mudah di-attach)"
+        echo "  2) systemd service (Otomatis start saat boot server)"
+        echo "  3) OpenRC service (Khusus Alpine / non-systemd init)"
+        echo "  4) Manual (Saya akan jalankan sendiri)"
+    fi
 
-    # Rekomendasikan systemd jika ada systemd, selain itu tmux
     DEFAULT_MGR=1
     if [ -d /run/systemd/system ] || command -v systemctl >/dev/null 2>&1; then
         DEFAULT_MGR=1
@@ -661,11 +779,18 @@ fi
 
 # Tanyakan start bot jika menggunakan mode tmux
 if [ "$EXEC_MODE" = "tmux" ]; then
-    START_TMUX=$(ask "Jalankan bot sekarang via ./start.sh? (y/n)" "y")
+    if [ "$START_BOT_FLAG" -eq 1 ]; then
+        START_TMUX="y"
+    else
+        START_TMUX=$(ask "Jalankan bot sekarang via ./start.sh? (y/n)" "y")
+    fi
     if [[ "$START_TMUX" =~ ^[Yy]$ ]]; then
         ./start.sh
     fi
 fi
+
+# Pastikan script konsol attach selalu executable
+chmod +x attach.sh attach.py 2>/dev/null || true
 
 header "Instalasi Selesai!"
 ok "Semua komponen telah berhasil dipasang dan dikonfigurasi."
@@ -676,9 +801,16 @@ echo ""
 echo "Untuk mengelola bot di masa mendatang:"
 if [ "$EXEC_MODE" = "systemd" ]; then
     echo "  • Status : sudo systemctl status telegram-bot"
+    echo "  • Konsol : ./attach.sh (Buka konsol interaktif tanpa mematikan service)"
     echo "  • Log    : sudo journalctl -u telegram-bot -f"
     echo "  • Restart: sudo systemctl restart telegram-bot"
     echo "  • Stop   : sudo systemctl stop telegram-bot"
+elif [ "$EXEC_MODE" = "openrc" ]; then
+    echo "  • Status : sudo rc-service telegram-bot status"
+    echo "  • Konsol : ./attach.sh (Buka konsol interaktif tanpa mematikan service)"
+    echo "  • Log    : tail -f /var/log/telegram-bot.log"
+    echo "  • Restart: sudo rc-service telegram-bot restart"
+    echo "  • Stop   : sudo rc-service telegram-bot stop"
 else
     echo "  • Start  : ./start.sh"
     echo "  • Attach : ./attach.sh"

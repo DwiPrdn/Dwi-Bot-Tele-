@@ -65,13 +65,22 @@ async def get_album_messages(client, reply):
 async def save_media_from_message(reply, chat_key, prefix):
     """
     Download single media dari pesan Telegram ke penyimpanan lokal permanen di server.
-    Return (local_path, is_voice, is_video_note).
+    Return (local_path, is_voice, is_video_note, is_sticker, sticker_emoji).
     """
     if not reply or not reply.media:
-        return None, False, False
+        return None, False, False, False, ""
 
     is_voice = bool(getattr(reply, "voice", False))
     is_video_note = bool(getattr(reply, "video_note", False))
+    is_sticker = bool(getattr(reply, "sticker", False))
+    sticker_emoji = getattr(reply.file, 'emoji', '') or ""
+
+    if not is_sticker and getattr(reply, "document", None):
+        for a in getattr(reply.document, "attributes", []):
+            if type(a).__name__ == "DocumentAttributeSticker":
+                is_sticker = True
+                if not sticker_emoji:
+                    sticker_emoji = getattr(a, "alt", "") or ""
 
     dest_dir = os.path.join(SAVED_MEDIA_DIR, str(chat_key))
     os.makedirs(dest_dir, exist_ok=True)
@@ -80,17 +89,17 @@ async def save_media_from_message(reply, chat_key, prefix):
 
     try:
         local_path = await reply.download_media(file=dest_path)
-        return local_path, is_voice, is_video_note
+        return local_path, is_voice, is_video_note, is_sticker, sticker_emoji
     except Exception as e:
         logger.error(f"Gagal download media untuk disimpan: {e}", exc_info=True)
-        return None, is_voice, is_video_note
+        return None, is_voice, is_video_note, is_sticker, sticker_emoji
 
 
 async def save_media_from_messages(messages, chat_key, prefix):
     """
     Download media dari daftar pesan Telegram (album/media group) ke disk lokal permanen.
     Return list of dicts: [
-        {"file_path": str, "is_voice": bool, "is_video_note": bool, "msg_id": int}, ...
+        {"file_path": str, "is_voice": bool, "is_video_note": bool, "is_sticker": bool, "sticker_emoji": str, "msg_id": int}, ...
     ]
     """
     results = []
@@ -103,6 +112,15 @@ async def save_media_from_messages(messages, chat_key, prefix):
             continue
         is_voice = bool(getattr(msg, "voice", False))
         is_video_note = bool(getattr(msg, "video_note", False))
+        is_sticker = bool(getattr(msg, "sticker", False))
+        sticker_emoji = getattr(msg.file, 'emoji', '') or ""
+        if not is_sticker and getattr(msg, "document", None):
+            for a in getattr(msg.document, "attributes", []):
+                if type(a).__name__ == "DocumentAttributeSticker":
+                    is_sticker = True
+                    if not sticker_emoji:
+                        sticker_emoji = getattr(a, "alt", "") or ""
+
         dest_path = os.path.join(dest_dir, f"{clean_prefix}_{msg.id}_{idx}")
         try:
             local_path = await msg.download_media(file=dest_path)
@@ -110,6 +128,8 @@ async def save_media_from_messages(messages, chat_key, prefix):
                 "file_path": local_path,
                 "is_voice": is_voice,
                 "is_video_note": is_video_note,
+                "is_sticker": is_sticker,
+                "sticker_emoji": sticker_emoji,
                 "msg_id": msg.id
             })
         except Exception as e:
@@ -118,6 +138,8 @@ async def save_media_from_messages(messages, chat_key, prefix):
                 "file_path": None,
                 "is_voice": is_voice,
                 "is_video_note": is_video_note,
+                "is_sticker": is_sticker,
+                "sticker_emoji": sticker_emoji,
                 "msg_id": msg.id
             })
     return results
@@ -245,21 +267,21 @@ async def send_stored_media_or_text(event_or_client, target, text, media_ref, bu
 
         # 2. Single Media
         local_path = media_ref.get("file_path")
-        is_voice = media_ref.get("is_voice", False)
-        is_video_note = media_ref.get("is_video_note", False)
-
-        if local_path and os.path.exists(local_path):
-            try:
-                return await client.send_file(
-                    target, file=local_path, caption=text or None,
-                    buttons=buttons, parse_mode="md", reply_to=reply_to,
-                    voice_note=is_voice, video_note=is_video_note
-                )
-            except Exception as e:
-                logger.error(f"Gagal kirim media dari file lokal ({local_path}): {e}")
-
         chat_id = media_ref.get("chat_id")
         msg_id = media_ref.get("msg_id")
+        is_voice = media_ref.get("is_voice", False)
+        is_video_note = media_ref.get("is_video_note", False)
+        is_sticker = media_ref.get("is_sticker", False)
+        sticker_emoji = media_ref.get("sticker_emoji", "") or "✨"
+
+        if not is_sticker and local_path:
+            ext = os.path.splitext(local_path)[1].lower()
+            if ext in [".webp", ".tgs", ".webm"] and not (is_voice or is_video_note):
+                is_sticker = True
+
+        # Prioritas 1: Gunakan orig.media dari Telegram jika masih ada.
+        # Ini mempertahankan tipe media asli secara sempurna (stiker static, live sticker, dsb)
+        # dan tidak mengirimnya sebagai dokumen/file attachment.
         if chat_id and msg_id:
             try:
                 orig = await client.get_messages(chat_id, ids=msg_id)
@@ -279,7 +301,24 @@ async def send_stored_media_or_text(event_or_client, target, text, media_ref, bu
                         pass
                     return sent
             except Exception as e:
-                logger.warning(f"Gagal ambil media tersimpan ({media_ref}): {e} - fallback ke teks.")
+                logger.warning(f"Gagal ambil orig.media dari Telegram ({chat_id}, {msg_id}): {e}")
+
+        # Prioritas 2: Fallback ke file lokal permanen di disk
+        if local_path and os.path.exists(local_path):
+            try:
+                attrs = []
+                if is_sticker:
+                    from telethon.tl.types import DocumentAttributeSticker, InputStickerSetEmpty
+                    attrs.append(DocumentAttributeSticker(alt=sticker_emoji, stickerset=InputStickerSetEmpty()))
+
+                return await client.send_file(
+                    target, file=local_path, caption=text or None,
+                    buttons=buttons, parse_mode="md", reply_to=reply_to,
+                    voice_note=is_voice, video_note=is_video_note,
+                    attributes=attrs if attrs else None
+                )
+            except Exception as e:
+                logger.error(f"Gagal kirim media dari file lokal ({local_path}): {e}")
 
     if text:
         return await client.send_message(target, text, buttons=buttons, parse_mode="md", reply_to=reply_to)
@@ -404,13 +443,15 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
             }
         elif reply and reply.media:
             safe_trig = re.sub(r'[^a-zA-Z0-9_-]', '_', triggers[0])[:20]
-            local_path, is_voice, is_video_note = await save_media_from_message(reply, chat_key, f"filter_{safe_trig}")
+            local_path, is_voice, is_video_note, is_sticker, sticker_emoji = await save_media_from_message(reply, chat_key, f"filter_{safe_trig}")
             entry = {
                 "type": "media",
                 "reply": saved_reply or None,
                 "file_path": local_path,
                 "is_voice": is_voice,
                 "is_video_note": is_video_note,
+                "is_sticker": is_sticker,
+                "sticker_emoji": sticker_emoji,
                 "chat_id": reply.chat_id,
                 "msg_id": reply.id
             }
@@ -551,13 +592,15 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
                 "msg_ids": [m.id for m in album_messages]
             }
         elif reply and reply.media:
-            local_path, is_voice, is_video_note = await save_media_from_message(reply, chat_key, f"note_{name}")
+            local_path, is_voice, is_video_note, is_sticker, sticker_emoji = await save_media_from_message(reply, chat_key, f"note_{name}")
             db[chat_key][name] = {
                 "type": "media",
                 "text": saved_text or None,
                 "file_path": local_path,
                 "is_voice": is_voice,
                 "is_video_note": is_video_note,
+                "is_sticker": is_sticker,
+                "sticker_emoji": sticker_emoji,
                 "chat_id": reply.chat_id,
                 "msg_id": reply.id
             }
@@ -747,7 +790,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
                 "msg_ids": [m.id for m in album_messages]
             }
         elif reply and reply.media:
-            local_path, is_voice, is_video_note = await save_media_from_message(reply, chat_key, "welcome")
+            local_path, is_voice, is_video_note, is_sticker, sticker_emoji = await save_media_from_message(reply, chat_key, "welcome")
             db[chat_key] = {
                 "enabled": prev.get("enabled", True),
                 "type": "media",
@@ -755,6 +798,8 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
                 "file_path": local_path,
                 "is_voice": is_voice,
                 "is_video_note": is_video_note,
+                "is_sticker": is_sticker,
+                "sticker_emoji": sticker_emoji,
                 "chat_id": reply.chat_id,
                 "msg_id": reply.id
             }

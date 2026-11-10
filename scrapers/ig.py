@@ -334,6 +334,15 @@ class InstagramScraper:
             for key, value in data.items():
                 if key in ('profile_grid_items', 'xdt_api__v1__profile_timeline'):
                     continue
+                # Dukung stringified JSON seperti contextJSON di PolarisEmbedSimple
+                if isinstance(value, str) and (value.startswith('{') or value.startswith('[')) and (shortcode in value or (media_id_str and media_id_str in value)):
+                    try:
+                        parsed_val = json.loads(value)
+                        res = self._find_target_post(parsed_val, shortcode, media_id_str)
+                        if res:
+                            return res
+                    except Exception:
+                        pass
                 res = self._find_target_post(value, shortcode, media_id_str)
                 if res:
                     return res
@@ -389,6 +398,20 @@ class InstagramScraper:
                         height=best_image.get("height", 0) or 0
                     )
 
+            display_resources = media_dict.get("display_resources")
+            if display_resources and isinstance(display_resources, list):
+                best_res = max(
+                    display_resources,
+                    key=lambda r: (r.get("config_width", 0) or 0) * (r.get("config_height", 0) or 0)
+                )
+                if best_res.get("src"):
+                    return MediaItem(
+                        type="IMAGE",
+                        url=html_lib.unescape(best_res["src"]),
+                        width=best_res.get("config_width", 0) or 0,
+                        height=best_res.get("config_height", 0) or 0
+                    )
+
             disp_url = media_dict.get("display_url") or media_dict.get("display_src")
             if disp_url:
                 return MediaItem(
@@ -424,11 +447,13 @@ class InstagramScraper:
         like_count = (
             target_post.get("like_count")
             or target_post.get("edge_media_preview_like", {}).get("count")
+            or target_post.get("edge_liked_by", {}).get("count")
             or 0
         )
         reply_count = (
             target_post.get("comment_count")
             or target_post.get("edge_media_to_comment", {}).get("count")
+            or target_post.get("edge_media_to_parent_comment", {}).get("count")
             or 0
         )
         posted_at = (
@@ -537,8 +562,8 @@ class InstagramScraper:
             media_items=media_items
         )
 
-    def _extract_post_from_html(self, html_content: str, shortcode: str) -> Optional[InstagramPostData]:
-        """Mengekstrak data postingan lengkap dari konten HTML Instagram."""
+    def _extract_post_from_html(self, html_content: str, shortcode: str, allow_opengraph: bool = True) -> Optional[InstagramPostData]:
+        """Mengekstrak data postingan lengkap dari konten HTML Instagram (Direct HTML atau Embed HTML)."""
         if not html_content:
             return None
 
@@ -552,14 +577,48 @@ class InstagramScraper:
                 continue
 
             if (shortcode in txt) or (media_id_str and media_id_str in txt):
-                if (txt.startswith('{') and txt.endswith('}')) or (txt.startswith('[') and txt.endswith(']')):
+                # 1a. Cek panggilan s.handle(...) ServerJS
+                if "s.handle(" in txt:
+                    idx = txt.find("s.handle(") + len("s.handle(")
+                    b_idx = txt.find("{", idx)
+                    if b_idx != -1:
+                        try:
+                            obj, _ = json.JSONDecoder().raw_decode(txt[b_idx:])
+                            post = self._find_target_post(obj, shortcode, media_id_str)
+                            if post:
+                                return self._parse_instagram_json(post, shortcode)
+                        except Exception:
+                            pass
+
+                # 1b. Cek window._sharedData atau assignment __additionalDataLoaded
+                for m in re.finditer(r'(?:window\._sharedData|__additionalDataLoaded\(.*?,\s*)\s*=\s*', txt):
+                    b_idx = txt.find("{", m.end())
+                    if b_idx != -1:
+                        try:
+                            obj, _ = json.JSONDecoder().raw_decode(txt[b_idx:])
+                            post = self._find_target_post(obj, shortcode, media_id_str)
+                            if post:
+                                return self._parse_instagram_json(post, shortcode)
+                        except Exception:
+                            pass
+
+                # 1c. Cek blok JSON standar dalam tag script
+                s_idx = txt.find('{')
+                e_idx = txt.rfind('}')
+                if s_idx != -1 and e_idx > s_idx:
                     try:
-                        data = json.loads(txt)
+                        data = json.loads(txt[s_idx:e_idx + 1])
                         post = self._find_target_post(data, shortcode, media_id_str)
                         if post:
                             return self._parse_instagram_json(post, shortcode)
                     except Exception:
-                        pass
+                        try:
+                            obj, _ = json.JSONDecoder().raw_decode(txt[s_idx:])
+                            post = self._find_target_post(obj, shortcode, media_id_str)
+                            if post:
+                                return self._parse_instagram_json(post, shortcode)
+                        except Exception:
+                            pass
 
                 matches = re.finditer(r'(\{.*?\"(?:code|shortcode)\":\s*\"' + re.escape(shortcode) + r'\".*?\})', txt)
                 for m in matches:
@@ -584,10 +643,11 @@ class InstagramScraper:
                     except Exception:
                         pass
 
-        # 3. Fallback OpenGraph tags
-        og_data = self._parse_opengraph(soup, shortcode)
-        if og_data and og_data.media_items:
-            return og_data
+        # 3. Fallback OpenGraph tags (hanya jika diizinkan)
+        if allow_opengraph:
+            og_data = self._parse_opengraph(soup, shortcode)
+            if og_data and og_data.media_items:
+                return og_data
 
         return None
 
@@ -734,64 +794,121 @@ class InstagramScraper:
     async def get_post_info(self, url: str) -> InstagramPostData:
         """
         Mengambil informasi postingan Instagram.
-        Mencoba mode Cookieless terlebih dahulu (tanpa login/cookies).
-        Jika gagal dan cookies tersedia, beralih ke fallback cookies.
-        Jika seluruh metode gagal, menyimpan output debug ke scrapers/logs/debug_ig.html & debug_full.html.
+        Mencoba mode Cookieless terlebih dahulu (tanpa login/cookies):
+          1. Direct HTML fetch (/p/{shortcode}/ atau /reel/{shortcode}/)
+          2. Embed HTML fetch (/p/{shortcode}/embed/captioned/) -> bebas login wall & lengkap carousel
+        Jika kedua metode cookieless gagal/kurang lengkap, beralih ke fallback cookies:
+          3a. Mobile/Web API dengan cookies
+          3b. Direct HTML dengan cookies
+        Jika seluruh metode terstruktur gagal, menggunakan OpenGraph meta tags sebagai last resort.
         """
         clean_url_str = self.clean_original_url(url)
         shortcode = self.extract_shortcode(clean_url_str)
         media_id = shortcode_to_media_id(shortcode)
+        is_carousel_hint = ("img_index" in url.lower()) or ("carousel" in url.lower())
 
         last_error = None
         last_debug_html = ""
 
-        # 1. Coba mode Cookieless (Guest / Tanpa Login)
+        # =========================================================
+        # 1. Mode Cookieless: Direct HTML
+        # =========================================================
+        post_data = None
         try:
             html_content, final_url = await self._fetch_html(clean_url_str, use_cookies=False)
             last_debug_html = html_content
             resolved_shortcode = self.extract_shortcode(final_url) or shortcode
-            post_data = self._extract_post_from_html(html_content, resolved_shortcode)
+            post_data = self._extract_post_from_html(html_content, resolved_shortcode, allow_opengraph=False)
             if post_data and post_data.media_items:
-                logger.info(f"[InstagramScraper] Berhasil scrape cookieless untuk post: {resolved_shortcode}")
-                return post_data
+                # Jika postingan ini bukan carousel tapi URL mengindikasikan carousel (?img_index=),
+                # lanjutkan ke endpoint embed terlebih dahulu untuk memastikan carousel terambil utuh
+                if not (is_carousel_hint and post_data.media_type != "CAROUSEL"):
+                    logger.info(f"[InstagramScraper] Berhasil scrape cookieless (Direct HTML) untuk post: {resolved_shortcode} ({len(post_data.media_items)} items)")
+                    return post_data
         except Exception as e:
-            logger.warning(f"[InstagramScraper] Mode cookieless gagal ({e}), mengecek opsi fallback...")
+            logger.debug(f"[InstagramScraper] Direct HTML cookieless gagal ({e}), mengecek opsi Embed...")
             last_error = e
 
-        # 2. Fallback: Coba menggunakan cookies jika file cookies tersedia
-        if self.cookies:
-            logger.info("[InstagramScraper] Mencoba fallback dengan cookies...")
+        # =========================================================
+        # 2. Mode Cookieless: Embed Endpoint (/embed/captioned/)
+        # =========================================================
+        try:
+            embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+            embed_html, _ = await self._fetch_html(embed_url, use_cookies=False)
+            if embed_html:
+                last_debug_html = embed_html
+                embed_post = self._extract_post_from_html(embed_html, shortcode, allow_opengraph=False)
+                if embed_post and embed_post.media_items:
+                    # Ambil like_count dari teks embed jika terdeteksi 0
+                    if embed_post.like_count == 0:
+                        m_likes = re.search(r'([\d,\.]+)\s+likes', embed_html, re.IGNORECASE)
+                        if m_likes:
+                            try:
+                                embed_post.like_count = int(m_likes.group(1).replace(',', '').replace('.', ''))
+                            except Exception:
+                                pass
+                    logger.info(f"[InstagramScraper] Berhasil scrape cookieless (Embed HTML) untuk post: {shortcode} ({len(embed_post.media_items)} items)")
+                    return embed_post
+        except Exception as embed_err:
+            logger.debug(f"[InstagramScraper] Embed HTML cookieless gagal: {embed_err}")
+            if not last_error:
+                last_error = embed_err
 
-            # 2a. Mobile/Web API dengan cookies
+        # Jika Direct HTML sebelumnya sempat menemukan post_data (misal 1 media saat carousel hint), gunakan itu jika embed juga tidak menemukan carousel
+        if post_data and post_data.media_items:
+            logger.info(f"[InstagramScraper] Menggunakan hasil Direct HTML cookieless untuk post: {shortcode} ({len(post_data.media_items)} items)")
+            return post_data
+
+        # =========================================================
+        # 3. Fallback: Coba menggunakan cookies jika file cookies tersedia
+        # =========================================================
+        if self.cookies:
+            logger.info("[InstagramScraper] Mode cookieless gagal, mencoba fallback dengan cookies...")
+
+            # 3a. Mobile/Web API dengan cookies (sangat akurat untuk Carousel & Media HD)
             if media_id:
                 try:
                     api_item, api_debug = await self._fetch_api_with_cookies(media_id)
                     if api_item:
-                        post_data = self._parse_instagram_json(api_item, shortcode)
-                        if post_data and post_data.media_items:
-                            logger.info(f"[InstagramScraper] Berhasil scrape via API dengan cookies fallback: {shortcode}")
-                            return post_data
+                        api_post = self._parse_instagram_json(api_item, shortcode)
+                        if api_post and api_post.media_items:
+                            logger.info(f"[InstagramScraper] Berhasil scrape via API dengan cookies fallback: {shortcode} ({len(api_post.media_items)} items)")
+                            return api_post
                     if api_debug:
                         last_debug_html = api_debug
                 except Exception as api_err:
                     logger.warning(f"[InstagramScraper] API fallback gagal: {api_err}")
                     last_error = api_err
 
-
-            # 2c. HTML fetch dengan cookies
+            # 3b. HTML fetch dengan cookies
             try:
                 html_content, final_url = await self._fetch_html(clean_url_str, use_cookies=True)
                 last_debug_html = html_content
                 resolved_shortcode = self.extract_shortcode(final_url) or shortcode
-                post_data = self._extract_post_from_html(html_content, resolved_shortcode)
-                if post_data and post_data.media_items:
+                cookie_post = self._extract_post_from_html(html_content, resolved_shortcode, allow_opengraph=False)
+                if cookie_post and cookie_post.media_items:
                     logger.info(f"[InstagramScraper] Berhasil scrape HTML dengan cookies fallback: {resolved_shortcode}")
-                    return post_data
+                    return cookie_post
             except Exception as e:
                 logger.debug(f"[InstagramScraper] Fallback HTML cookies gagal: {e}")
                 last_error = e
 
-        # 3. Semua metode gagal: Simpan output debug ke scrapers/logs/debug_ig.html & debug_full.html
+        # =========================================================
+        # 4. Last Resort Fallback: Coba OpenGraph meta tags jika HTML sempat terambil
+        # =========================================================
+        if last_debug_html:
+            try:
+                soup = BeautifulSoup(last_debug_html, "html.parser")
+                og_data = self._parse_opengraph(soup, shortcode)
+                if og_data and og_data.media_items:
+                    logger.info(f"[InstagramScraper] Menggunakan OpenGraph tags sebagai last-resort fallback: {shortcode}")
+                    return og_data
+            except Exception as og_err:
+                logger.debug(f"[InstagramScraper] OpenGraph fallback gagal: {og_err}")
+
+        # =========================================================
+        # 5. Semua metode gagal: Simpan output debug
+        # =========================================================
         debug_output_text = last_debug_html or f"Gagal mengekstrak postingan Instagram: {shortcode}\nURL: {url}\nLast error: {last_error}"
         debug_file = _save_debug_log(debug_output_text)
         logger.info(f"[InstagramScraper] File debug disimpan di '{debug_file}'.")

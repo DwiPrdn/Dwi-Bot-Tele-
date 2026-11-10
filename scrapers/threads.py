@@ -183,6 +183,7 @@ class ThreadsScraper:
                     or "video_versions" in data
                     or "carousel_media" in data
                     or "user" in data
+                    or "text_post_app_info" in data
                 ):
                     return data
 
@@ -216,39 +217,134 @@ class ThreadsScraper:
 
     def _parse_media_object(self, media_dict: Dict[str, Any]) -> Optional[MediaItem]:
         """Mengekstrak resolusi video atau gambar tertinggi dari sub-objek media."""
+        if not isinstance(media_dict, dict):
+            return None
         try:
+            # 1. Video
             video_versions = media_dict.get("video_versions") or []
-            if video_versions and isinstance(video_versions, list):
-                best_video = max(
-                    video_versions,
-                    key=lambda v: (v.get("width", 0) or 0) * (v.get("height", 0) or 0)
-                )
-                v_url = best_video.get("url")
-                if v_url:
-                    return MediaItem(
-                        type="VIDEO",
-                        url=html_lib.unescape(v_url),
-                        width=best_video.get("width", 0) or 0,
-                        height=best_video.get("height", 0) or 0
+            if isinstance(video_versions, list) and video_versions:
+                valid_videos = [v for v in video_versions if isinstance(v, dict) and v.get("url")]
+                if valid_videos:
+                    best_video = max(
+                        valid_videos,
+                        key=lambda v: (v.get("width", 0) or 0) * (v.get("height", 0) or 0)
                     )
+                    v_url = best_video.get("url")
+                    if v_url:
+                        return MediaItem(
+                            type="VIDEO",
+                            url=html_lib.unescape(v_url),
+                            width=int(best_video.get("width") or 0),
+                            height=int(best_video.get("height") or 0)
+                        )
 
+            # 2. Image
             image_candidates = (media_dict.get("image_versions2") or {}).get("candidates") or []
-            if image_candidates and isinstance(image_candidates, list):
-                best_image = max(
-                    image_candidates,
-                    key=lambda img: (img.get("width", 0) or 0) * (img.get("height", 0) or 0)
-                )
-                img_url = best_image.get("url")
-                if img_url:
-                    return MediaItem(
-                        type="IMAGE",
-                        url=html_lib.unescape(img_url),
-                        width=best_image.get("width", 0) or 0,
-                        height=best_image.get("height", 0) or 0
+            if isinstance(image_candidates, list) and image_candidates:
+                valid_images = [img for img in image_candidates if isinstance(img, dict) and img.get("url")]
+                if valid_images:
+                    best_image = max(
+                        valid_images,
+                        key=lambda img: (img.get("width", 0) or 0) * (img.get("height", 0) or 0)
                     )
+                    img_url = best_image.get("url")
+                    if img_url:
+                        return MediaItem(
+                            type="IMAGE",
+                            url=html_lib.unescape(img_url),
+                            width=int(best_image.get("width") or 0),
+                            height=int(best_image.get("height") or 0)
+                        )
+
+            # 3. Direct image url fallback
+            direct_img = media_dict.get("image_url") or media_dict.get("display_url")
+            if direct_img and isinstance(direct_img, str) and direct_img.startswith("http"):
+                return MediaItem(
+                    type="IMAGE",
+                    url=html_lib.unescape(direct_img),
+                    width=0,
+                    height=0
+                )
         except Exception as e:
             logger.warning(f"Gagal parsing sub-object media: {e}")
         return None
+
+    def _extract_media_items(self, target_post: Dict[str, Any]) -> tuple[List[MediaItem], str]:
+        """
+        Mengekstrak list MediaItem dan menentukan media_type dari objek postingan Threads.
+        Mendukung format standar (carousel_media, image_versions2, video_versions),
+        format baru inline media (text_post_app_info.linked_inline_media),
+        serta repost/quote post (share_info.quoted_attachment_post / quoted_post).
+        """
+        media_items: List[MediaItem] = []
+
+        def parse_container(obj: Dict[str, Any]):
+            if not isinstance(obj, dict):
+                return
+            # 1. Cek carousel di container ini
+            carousel = obj.get("carousel_media")
+            if isinstance(carousel, list) and len(carousel) > 0:
+                for sub in carousel:
+                    item = self._parse_media_object(sub)
+                    if item:
+                        media_items.append(item)
+                return
+
+            # 2. Cek single media (video / image)
+            item = self._parse_media_object(obj)
+            if item:
+                media_items.append(item)
+
+        # Langkah 1: Cek langsung di target_post
+        parse_container(target_post)
+
+        # Langkah 2: Jika belum ada media, cek di text_post_app_info.linked_inline_media
+        if not media_items:
+            tpai = target_post.get("text_post_app_info") or {}
+            linked_media = tpai.get("linked_inline_media")
+            if isinstance(linked_media, dict):
+                parse_container(linked_media)
+            elif isinstance(linked_media, list):
+                for lm in linked_media:
+                    parse_container(lm)
+
+        # Langkah 3: Jika belum ada media, cek di share_info (quoted / reposted post)
+        if not media_items:
+            tpai = target_post.get("text_post_app_info") or {}
+            share_info = tpai.get("share_info") or {}
+            if isinstance(share_info, dict):
+                for candidate_key in ("quoted_attachment_post", "quoted_post", "reposted_post"):
+                    cand = share_info.get(candidate_key)
+                    if isinstance(cand, dict):
+                        parse_container(cand)
+                        # Jika cand juga punya linked_inline_media
+                        if not media_items:
+                            cand_tpai = cand.get("text_post_app_info") or {}
+                            cand_lm = cand_tpai.get("linked_inline_media")
+                            if isinstance(cand_lm, dict):
+                                parse_container(cand_lm)
+                        if media_items:
+                            break
+
+        # Deduplikasi berdasarkan base URL
+        seen_urls = set()
+        unique_media_items = []
+        for it in media_items:
+            u_base = it.url.split("?")[0]
+            if u_base not in seen_urls:
+                seen_urls.add(u_base)
+                unique_media_items.append(it)
+        media_items = unique_media_items
+
+        # Tentukan media_type
+        if len(media_items) > 1:
+            media_type = "CAROUSEL"
+        elif len(media_items) == 1:
+            media_type = "SINGLE_VIDEO" if media_items[0].type == "VIDEO" else "SINGLE_IMAGE"
+        else:
+            media_type = "TEXT_ONLY"
+
+        return media_items, media_type
 
     def _parse_threads_json(self, target_post: Dict[str, Any], shortcode: str) -> ThreadsPostData:
         """Mengonversi dictionary data postingan mentah menjadi objek ThreadsPostData."""
@@ -264,27 +360,28 @@ class ThreadsScraper:
         else:
             caption_text = ""
 
+        # Jika caption kosong pada target_post tapi ada quoted post dengan caption
+        if not caption_text.strip():
+            tpai = target_post.get("text_post_app_info") or {}
+            share_info = tpai.get("share_info") or {}
+            if isinstance(share_info, dict):
+                for cand_key in ("quoted_attachment_post", "quoted_post", "reposted_post"):
+                    cand = share_info.get(cand_key)
+                    if isinstance(cand, dict) and cand.get("caption"):
+                        c_cand = cand.get("caption")
+                        if isinstance(c_cand, dict):
+                            caption_text = c_cand.get("text") or ""
+                        elif isinstance(c_cand, str):
+                            caption_text = c_cand
+                        if caption_text.strip():
+                            break
+
         like_count = target_post.get("like_count", 0) or 0
         text_post_info = target_post.get("text_post_app_info") or {}
         reply_count = text_post_info.get("direct_reply_count", 0) or 0
         posted_at = target_post.get("taken_at", 0) or int(time.time())
 
-        media_items: List[MediaItem] = []
-        carousel_media = target_post.get("carousel_media")
-
-        if carousel_media and isinstance(carousel_media, list) and len(carousel_media) > 0:
-            media_type = "CAROUSEL"
-            for sub_media in carousel_media:
-                parsed_item = self._parse_media_object(sub_media)
-                if parsed_item:
-                    media_items.append(parsed_item)
-        else:
-            parsed_item = self._parse_media_object(target_post)
-            if parsed_item:
-                media_items.append(parsed_item)
-                media_type = "SINGLE_VIDEO" if parsed_item.type == "VIDEO" else "SINGLE_IMAGE"
-            else:
-                media_type = "TEXT_ONLY"
+        media_items, media_type = self._extract_media_items(target_post)
 
         return ThreadsPostData(
             post_id=str(target_post.get("id") or target_post.get("pk") or shortcode),
@@ -346,47 +443,61 @@ class ThreadsScraper:
         """Mengekstrak data postingan lengkap dari konten HTML Threads."""
         soup = BeautifulSoup(html_content, "html.parser")
 
-        # 1. Telusuri semua tag <script> yang mengandung shortcode
-        for script in soup.find_all("script"):
-            txt = script.get_text().strip()
-            if not txt or shortcode not in txt:
-                continue
+        # Resolusi canonical / og:url shortcode jika URL yang diminta berupa link share
+        codes_to_try = [shortcode]
+        canonical = soup.find("link", rel="canonical")
+        og_url = soup.find("meta", property="og:url")
+        canon_href = (canonical.get("href") if canonical else "") or (og_url.get("content") if og_url else "")
+        if canon_href and "post" in canon_href:
+            try:
+                c_code = self.extract_shortcode(canon_href)
+                if c_code and c_code not in codes_to_try:
+                    codes_to_try.insert(0, c_code)
+            except Exception:
+                pass
 
-            if (txt.startswith('{') and txt.endswith('}')) or (txt.startswith('[') and txt.endswith(']')):
-                try:
-                    data = json.loads(txt)
-                    post = self._find_target_post(data, shortcode)
-                    if post and ("user" in post or "video_versions" in post or "image_versions2" in post or "caption" in post):
-                        return self._parse_threads_json(post, shortcode)
-                except Exception:
-                    pass
+        for cur_code in codes_to_try:
+            # 1. Telusuri semua tag <script> yang mengandung shortcode
+            for script in soup.find_all("script"):
+                txt = script.get_text().strip()
+                if not txt or cur_code not in txt:
+                    continue
 
-            # Cari blok JSON di dalam script jika ada wrapper JS
-            matches = re.finditer(r'(\{.*?\"code\":\s*\"' + re.escape(shortcode) + r'\".*?\})', txt)
-            for m in matches:
-                try:
-                    data = json.loads(m.group(1))
-                    post = self._find_target_post(data, shortcode)
-                    if post:
-                        return self._parse_threads_json(post, shortcode)
-                except Exception:
-                    pass
-
-        # 2. Fallback: Cari di raw HTML jika script tag berada di luar DOM / streaming BigPipe
-        if shortcode in html_content:
-            for m in re.finditer(r'(\{\"require\":\[\[\"ScheduledServerJS\".*?\]\]\})', html_content):
-                block = m.group(1)
-                if shortcode in block:
+                if (txt.startswith('{') and txt.endswith('}')) or (txt.startswith('[') and txt.endswith(']')):
                     try:
-                        data = json.loads(block)
-                        post = self._find_target_post(data, shortcode)
-                        if post:
-                            return self._parse_threads_json(post, shortcode)
+                        data = json.loads(txt)
+                        post = self._find_target_post(data, cur_code)
+                        if post and ("user" in post or "video_versions" in post or "image_versions2" in post or "caption" in post or "text_post_app_info" in post):
+                            return self._parse_threads_json(post, cur_code)
                     except Exception:
                         pass
 
+                # Cari blok JSON di dalam script jika ada wrapper JS
+                matches = re.finditer(r'(\{.*?\"code\":\s*\"' + re.escape(cur_code) + r'\".*?\})', txt)
+                for m in matches:
+                    try:
+                        data = json.loads(m.group(1))
+                        post = self._find_target_post(data, cur_code)
+                        if post:
+                            return self._parse_threads_json(post, cur_code)
+                    except Exception:
+                        pass
+
+            # 2. Fallback: Cari di raw HTML jika script tag berada di luar DOM / streaming BigPipe
+            if cur_code in html_content:
+                for m in re.finditer(r'(\{\"require\":\[\[\"ScheduledServerJS\".*?\]\]\})', html_content):
+                    block = m.group(1)
+                    if cur_code in block:
+                        try:
+                            data = json.loads(block)
+                            post = self._find_target_post(data, cur_code)
+                            if post:
+                                return self._parse_threads_json(post, cur_code)
+                        except Exception:
+                            pass
+
         # 3. Fallback: OpenGraph tags
-        og_data = self._parse_opengraph(soup, shortcode)
+        og_data = self._parse_opengraph(soup, codes_to_try[0])
         if og_data:
             return og_data
 

@@ -26,7 +26,15 @@ class StickerSnatcher:
         self.bot_username = (bot_username or "").lstrip("@")
         self.temp_dir = temp_dir
         self.api_url = f"https://api.telegram.org/bot{self.bot_token}"
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._user_pack_cache: Dict[int, int] = {}
         os.makedirs(self.temp_dir, exist_ok=True)
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=25)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+        return self._session
 
     async def upload_sticker_file(self, user_id: int, file_path: str, sticker_format: str) -> Optional[str]:
         """
@@ -47,15 +55,14 @@ class StickerSnatcher:
                 file_bytes = f.read()
             data.add_field('sticker', file_bytes, filename=filename, content_type=content_type)
 
-            timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, data=data) as resp:
-                    res = await resp.json()
-                    if res.get('ok'):
-                        return res['result']['file_id']
-                    else:
-                        logger.error(f"[StickerSnatcher] uploadStickerFile failed: {res}")
-                        return None
+            session = await self._get_session()
+            async with session.post(url, data=data) as resp:
+                res = await resp.json()
+                if res.get('ok'):
+                    return res['result']['file_id']
+                else:
+                    logger.error(f"[StickerSnatcher] uploadStickerFile failed: {res}")
+                    return None
         except Exception as e:
             logger.error(f"[StickerSnatcher] Exception in uploadStickerFile: {e}", exc_info=True)
             return None
@@ -72,17 +79,16 @@ class StickerSnatcher:
         url = f"{self.api_url}/getStickerSet"
         for attempt in range(2):
             try:
-                timeout = aiohttp.ClientTimeout(total=10)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(url, params={'name': name}) as resp:
-                        res = await resp.json()
-                        if res.get('ok'):
-                            return res['result'], False
-                        desc = str(res.get('description', '')).upper()
-                        if 'STICKERSET_INVALID' in desc:
-                            return None, True
-                        logger.warning(f"[StickerSnatcher] getStickerSet API response: {res}")
-                        return None, False
+                session = await self._get_session()
+                async with session.get(url, params={'name': name}) as resp:
+                    res = await resp.json()
+                    if res.get('ok'):
+                        return res['result'], False
+                    desc = str(res.get('description', '')).upper()
+                    if 'STICKERSET_INVALID' in desc:
+                        return None, True
+                    logger.warning(f"[StickerSnatcher] getStickerSet API response: {res}")
+                    return None, False
             except Exception as e:
                 logger.error(f"[StickerSnatcher] getStickerSet attempt {attempt+1} error: {e}")
                 if attempt == 0:
@@ -106,14 +112,13 @@ class StickerSnatcher:
             }])
         }
         try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, data=payload) as resp:
-                    res = await resp.json()
-                    if res.get('ok'):
-                        return True
-                    logger.error(f"[StickerSnatcher] createNewStickerSet error: {res}")
-                    return False
+            session = await self._get_session()
+            async with session.post(url, data=payload) as resp:
+                res = await resp.json()
+                if res.get('ok'):
+                    return True
+                logger.error(f"[StickerSnatcher] createNewStickerSet error: {res}")
+                return False
         except Exception as e:
             logger.error(f"[StickerSnatcher] Exception createNewStickerSet: {e}")
             return False
@@ -133,14 +138,13 @@ class StickerSnatcher:
             })
         }
         try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, data=payload) as resp:
-                    res = await resp.json()
-                    if res.get('ok'):
-                        return True
-                    logger.error(f"[StickerSnatcher] addStickerToSet error: {res}")
-                    return False
+            session = await self._get_session()
+            async with session.post(url, data=payload) as resp:
+                res = await resp.json()
+                if res.get('ok'):
+                    return True
+                logger.error(f"[StickerSnatcher] addStickerToSet error: {res}")
+                return False
         except Exception as e:
             logger.error(f"[StickerSnatcher] Exception addStickerToSet: {e}")
             return False
@@ -213,26 +217,21 @@ class StickerSnatcher:
             pass
 
         ext = input_path.lower().split('.')[-1]
-        temp_anim_input = None
+        is_anim_webp_or_png = False
+        anim_info = None
 
         if ext in ['mp4', 'mov', 'webm', 'mkv', 'gif', 'avi', 'flv', 'wmv']:
             is_video = True
         elif ext in ['webp', 'png']:
-
             try:
                 from PIL import Image
                 with Image.open(input_path) as im:
                     if getattr(im, 'is_animated', False) and getattr(im, 'n_frames', 1) > 1:
                         is_video = True
-
-                        temp_anim_input = os.path.join(self.temp_dir, f"temp_anim_{user_id}_{int(time.time()*1000)}.gif")
-                        frames = []
-                        durations = []
-                        for i in range(im.n_frames):
-                            im.seek(i)
-                            frames.append(im.convert('RGBA'))
-                            durations.append(im.info.get('duration', 100))
-                        frames[0].save(temp_anim_input, save_all=True, append_images=frames[1:], duration=durations, loop=0)
+                        is_anim_webp_or_png = True
+                        dur = im.info.get('duration', 100) or 100
+                        fps = max(10, min(30, int(round(1000 / max(10, dur)))))
+                        anim_info = (im.n_frames, fps, im.size)
             except Exception as e:
                 logger.warning(f"[StickerSnatcher] PIL check animated error: {e}")
 
@@ -269,74 +268,174 @@ class StickerSnatcher:
         out_name = f"snatch_{user_id}_{int(time.time() * 1000)}"
         output_file = os.path.join(self.temp_dir, f"{out_name}.webm")
 
-        actual_input = temp_anim_input if (temp_anim_input and os.path.exists(temp_anim_input)) else input_path
-
         MAX_STICKER_DURATION = "3.0"
 
-        if not is_video:
-
+        if is_anim_webp_or_png and anim_info:
+            n_frames, src_fps, (src_w, src_h) = anim_info
             cmd = [
                 "ffmpeg", "-y",
-                "-loop", "1", "-i", actual_input,
+                "-f", "rawvideo",
+                "-pix_fmt", "rgba",
+                "-s", f"{src_w}x{src_h}",
+                "-r", str(src_fps),
+                "-i", "-",
+                "-t", MAX_STICKER_DURATION,
                 "-c:v", "libvpx-vp9",
                 "-pix_fmt", "yuva420p",
-                "-vf", f"scale={tw}:{th},fps=30",
-                "-t", MAX_STICKER_DURATION,
-                "-b:v", "150k",
+                "-threads", "4",
+                "-row-mt", "1",
+                "-vf", f"scale={tw}:{th}:flags=lanczos,fps=30",
+                "-deadline", "realtime",
+                "-cpu-used", "5",
+                "-crf", "24",
+                "-b:v", "480k",
+                "-maxrate", "550k",
+                "-bufsize", "500k",
+                "-an",
+                output_file
+            ]
+        elif not is_video:
+            cmd = [
+                "ffmpeg", "-y",
+                "-loop", "1", "-i", input_path,
+                "-c:v", "libvpx-vp9",
+                "-pix_fmt", "yuva420p",
+                "-threads", "4",
+                "-row-mt", "1",
+                "-vf", f"scale={tw}:{th}:flags=lanczos",
+                "-r", "10",
+                "-t", "0.5",
+                "-deadline", "realtime",
+                "-cpu-used", "5",
+                "-crf", "20",
+                "-b:v", "300k",
+                "-maxrate", "350k",
+                "-bufsize", "400k",
                 "-an",
                 output_file
             ]
         else:
-
             cmd = ["ffmpeg", "-y"]
             if start_offset > 0:
                 cmd.extend(["-ss", str(start_offset)])
             cmd.extend([
-                "-i", actual_input,
+                "-i", input_path,
                 "-t", MAX_STICKER_DURATION,
                 "-c:v", "libvpx-vp9",
                 "-pix_fmt", "yuva420p",
-                "-vf", f"scale={tw}:{th},fps=30",
-                "-b:v", "180k",
-                "-maxrate", "240k",
-                "-bufsize", "450k",
+                "-threads", "4",
+                "-row-mt", "1",
+                "-vf", f"scale={tw}:{th}:flags=lanczos,fps=30",
+                "-deadline", "realtime",
+                "-cpu-used", "5",
+                "-crf", "24",
+                "-b:v", "480k",
+                "-maxrate", "550k",
+                "-bufsize", "500k",
                 "-an",
                 output_file
             ])
 
         try:
-            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            _, stderr = await proc.communicate()
-            if proc.returncode == 0 and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+            if is_anim_webp_or_png and anim_info:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                from PIL import Image
+                with Image.open(input_path) as im:
+                    max_frames = min(im.n_frames, int(float(MAX_STICKER_DURATION) * anim_info[1]) + 5)
+                    for i in range(max_frames):
+                        im.seek(i)
+                        proc.stdin.write(im.convert('RGBA').tobytes())
+                        await proc.stdin.drain()
+                proc.stdin.close()
+                _, stderr = await proc.communicate()
+            else:
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                _, stderr = await proc.communicate()
 
-                if os.path.getsize(output_file) > 256 * 1024:
-                    for target_br in ["120k", "90k", "60k", "40k"]:
+            if proc.returncode == 0 and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
+                max_bytes = 256 * 1024
+                if os.path.getsize(output_file) > max_bytes:
+                    fallback_bitrates = [("380k", "28"), ("280k", "32"), ("200k", "36"), ("140k", "40")] if is_video else [("200k", "25"), ("120k", "30"), ("80k", "35")]
+                    for target_br, crf_val in fallback_bitrates:
                         lower_out = os.path.join(self.temp_dir, f"{out_name}_low.webm")
-                        cmd_low = [
-                            "ffmpeg", "-y", "-i", output_file,
-                            "-c:v", "libvpx-vp9",
-                            "-pix_fmt", "yuva420p",
-                            "-b:v", target_br,
-                            "-maxrate", target_br,
-                            "-bufsize", "200k",
-                            "-an", lower_out
-                        ]
-                        proc_low = await asyncio.create_subprocess_exec(*cmd_low, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                        await proc_low.communicate()
-                        if os.path.exists(lower_out) and os.path.getsize(lower_out) <= 256 * 1024:
+                        if is_anim_webp_or_png and anim_info:
+                            cmd_low = [
+                                "ffmpeg", "-y",
+                                "-f", "rawvideo",
+                                "-pix_fmt", "rgba",
+                                "-s", f"{anim_info[2][0]}x{anim_info[2][1]}",
+                                "-r", str(anim_info[1]),
+                                "-i", "-",
+                                "-t", MAX_STICKER_DURATION,
+                                "-c:v", "libvpx-vp9",
+                                "-pix_fmt", "yuva420p",
+                                "-threads", "4",
+                                "-row-mt", "1",
+                                "-vf", f"scale={tw}:{th}:flags=lanczos,fps=30",
+                                "-deadline", "realtime",
+                                "-cpu-used", "5",
+                                "-crf", crf_val,
+                                "-b:v", target_br,
+                                "-maxrate", target_br,
+                                "-bufsize", "400k",
+                                "-an", lower_out
+                            ]
+                            proc_low = await asyncio.create_subprocess_exec(
+                                *cmd_low,
+                                stdin=asyncio.subprocess.PIPE,
+                                stdout=asyncio.subprocess.DEVNULL,
+                                stderr=asyncio.subprocess.PIPE
+                            )
+                            from PIL import Image
+                            with Image.open(input_path) as im:
+                                max_frames = min(im.n_frames, int(float(MAX_STICKER_DURATION) * anim_info[1]) + 5)
+                                for i in range(max_frames):
+                                    im.seek(i)
+                                    proc_low.stdin.write(im.convert('RGBA').tobytes())
+                                    await proc_low.drain()
+                            proc_low.stdin.close()
+                            await proc_low.communicate()
+                        else:
+                            cmd_low = ["ffmpeg", "-y"]
+                            if is_video and start_offset > 0:
+                                cmd_low.extend(["-ss", str(start_offset)])
+                            cmd_low.extend([
+                                "-i", input_path,
+                                "-t", MAX_STICKER_DURATION if is_video else "0.5",
+                                "-c:v", "libvpx-vp9",
+                                "-pix_fmt", "yuva420p",
+                                "-threads", "4",
+                                "-row-mt", "1",
+                                "-vf", f"scale={tw}:{th}:flags=lanczos" + (",fps=30" if is_video else ""),
+                                "-deadline", "realtime",
+                                "-cpu-used", "5",
+                                "-crf", crf_val,
+                                "-b:v", target_br,
+                                "-maxrate", target_br,
+                                "-bufsize", "400k",
+                                "-an", lower_out
+                            ])
+                            proc_low = await asyncio.create_subprocess_exec(*cmd_low, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                            await proc_low.communicate()
+
+                        if os.path.exists(lower_out) and 0 < os.path.getsize(lower_out) <= max_bytes:
                             os.replace(lower_out, output_file)
                             break
+                        elif os.path.exists(lower_out):
+                            try:
+                                os.remove(lower_out)
+                            except Exception:
+                                pass
 
                 return output_file, ""
             return None, f"Gagal konversi ke WebM VP9: {stderr.decode()[:150]}"
         except Exception as e:
             return None, f"Error konversi stiker: {e}"
-        finally:
-            if temp_anim_input and os.path.exists(temp_anim_input):
-                try:
-                    os.remove(temp_anim_input)
-                except Exception:
-                    pass
 
     async def snatch_to_pack(
         self, user_id: int, user_first_name: str, input_media_path: str, emoji: str = "✨", start_offset: float = 0.0
@@ -347,7 +446,7 @@ class StickerSnatcher:
         Returns:
             (success: bool, pack_name_or_error: str, pack_url: str, pack_title: str)
         """
-        # 1. Konversi media ke WebM VP9 (maksimum 3.0 detik resmi Telegram)
+        # 1. Konversi media ke WebM VP9 berkecepatan tinggi
         converted_file, err = await self.convert_to_sticker(input_media_path, user_id, start_offset=start_offset)
         if not converted_file:
             return False, err, "", ""
@@ -365,8 +464,8 @@ class StickerSnatcher:
             if not file_id:
                 return False, "Gagal mengunggah file stiker ke server Telegram.", "", ""
 
-            # 3. Cari pack pengguna yang belum penuh (< 120 stiker)
-            pack_num = 1
+            # 3. Cari pack pengguna yang belum penuh (< 120 stiker), mulai dari pack aktif di cache
+            pack_num = self._user_pack_cache.get(user_id, 1)
             chosen_pack_name = ""
             chosen_pack_title = ""
             pack_url = ""
@@ -377,20 +476,18 @@ class StickerSnatcher:
                 sticker_set, not_found = await self.get_sticker_set(pack_name)
 
                 if not_found:
-
                     ok = await self.create_new_sticker_set(user_id, pack_name, expected_title, file_id, emoji, sticker_format)
                     if ok:
                         chosen_pack_name = pack_name
                         chosen_pack_title = expected_title
                         pack_url = f"https://t.me/addstickers/{pack_name}"
+                        self._user_pack_cache[user_id] = pack_num
                         break
                     else:
                         return False, "Gagal membuat sticker pack baru.", "", ""
                 elif sticker_set is None:
-
                     return False, "Gagal menghubungi Telegram untuk memeriksa status sticker pack.", "", ""
                 else:
-
                     curr_title = sticker_set.get('title', '')
                     if curr_title != expected_title:
                         await self.set_sticker_set_title(pack_name, expected_title)
@@ -404,11 +501,13 @@ class StickerSnatcher:
                         if ok:
                             chosen_pack_name = pack_name
                             pack_url = f"https://t.me/addstickers/{pack_name}"
+                            self._user_pack_cache[user_id] = pack_num
                             break
                         else:
                             return False, "Gagal menambahkan stiker ke pack yang ada.", "", ""
                     else:
                         pack_num += 1
+                        self._user_pack_cache[user_id] = pack_num
 
             if not chosen_pack_name:
                 return False, "Semua sticker pack kamu sudah penuh (maks 50 pack).", "", ""
@@ -416,7 +515,6 @@ class StickerSnatcher:
             return True, chosen_pack_name, pack_url, chosen_pack_title
 
         finally:
-
             if converted_file and os.path.exists(converted_file):
                 try:
                     os.remove(converted_file)

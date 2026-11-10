@@ -1,407 +1,556 @@
 # Dwi-Bot-Tele-
 
-[![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![Telethon](https://img.shields.io/badge/Telethon-MTProto-blueviolet?logo=telegram&logoColor=white)](https://github.com/LonamiWebs/Telethon)
 [![AI](https://img.shields.io/badge/AI-Google%20Gemini-4285F4?logo=google&logoColor=white)](https://aistudio.google.com/)
 [![OS](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Termux-success?logo=linux&logoColor=white)](https://github.com/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-A multifunction Telegram bot built with **Telethon (MTProto API)**. It handles media downloading across 13+ platforms, multi-turn AI chat and vision analysis, live Formula 1 and MotoGP standings, group management with AI verification challenges, music downloading, Gofile mirroring, prayer times alerts, and includes an interactive terminal CLI to control the bot directly from your server console.
+An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTProto API)**. Built for high performance, reliability, and modern group management, it features social media extraction across 13+ platforms with cookieless scrapers and aria2 acceleration, Quotly-style quotation sticker bubble creation with 2x supersampling, granular group permissions firewall, interactive music suite with Shazam song identification, live Formula 1 and MotoGP telemetry visual cards, AI-driven human verification challenges, cloud mirroring to Gofile, prayer alerts with auto-adzan broadcasts, and a terminal REPL console to control your bot directly from the host server.
 
 ---
 
 ## Table of Contents
 
-- [What is this bot for?](#what-is-this-bot-for)
-- [Features](#features)
-- [Module Architecture](#module-architecture)
-- [Command Reference](#command-reference)
+- [Core Highlights](#core-highlights)
+- [Key Features](#key-features)
+  - [1. Quotation Bubble Generator (`/qu`)](#1-quotation-bubble-generator-qu)
+  - [2. Group Permission Firewall (`/perm`)](#2-group-permission-firewall-perm)
+  - [3. Universal Media Downloader](#3-universal-media-downloader)
+  - [4. Music & Audio Suite (`/msc`)](#4-music--audio-suite-msc)
+  - [5. Motorsport Hub (F1 & MotoGP)](#5-motorsport-hub-f1--motogp)
+  - [6. Artificial Intelligence & Vision](#6-artificial-intelligence--vision)
+  - [7. Group Moderation & AI Join Verification Gate](#7-group-moderation--ai-join-verification-gate)
+  - [8. Cloud Storage Mirroring (`/mirror`)](#8-cloud-storage-mirroring-mirror)
+  - [9. Automated Prayer Alerts & Adzan](#9-automated-prayer-alerts--adzan)
+  - [10. Interactive Terminal REPL Console](#10-interactive-terminal-repl-console)
+- [Command Reference Matrix](#command-reference-matrix)
 - [Terminal CLI Usage](#terminal-cli-usage)
-- [Installation & Setup](#installation--setup)
-  - [Option 1: Quick Setup (`install.sh`)](#option-1-quick-setup-installsh)
-  - [Option 2: Manual Setup](#option-2-manual-setup)
+- [Project Architecture](#project-architecture)
+- [System Requirements & Distro Support](#system-requirements--distro-support)
+- [Installation & Quick Start](#installation--quick-start)
+  - [Automated Installer (`install.sh`)](#automated-installer-installsh)
+  - [CLI Flags Reference](#cli-flags-reference)
+  - [Managing Bot Background Process](#managing-bot-background-process)
+  - [Production Setup via Systemd](#production-setup-via-systemd)
+  - [Manual Setup](#manual-setup)
 - [Environment Configuration (`.env`)](#environment-configuration-env)
-- [Running the Bot](#running-the-bot)
 - [License](#license)
 
 ---
 
-## What is this bot for?
+## Core Highlights
 
-This bot serves as a flexible all-in-one assistant for both personal chats and Telegram groups:
-- **Media & Music Downloads**: Automatically downloads videos, audio, and photos from links (TikTok, IG, YouTube, X, Spotify, etc.).
-- **AI Assistant**: Answers questions, writes code, and analyzes images using Google Gemini with multi-key rotation.
-- **Group Moderation & Security**: Protects groups from spam bots via an AI-generated verification challenge in private chat, plus auto-replies (filters), notes with media album support, and moderation tools (ban, mute, kick).
-- **Motorsports Hub**: Tracks Formula 1 and MotoGP schedules, standings, and race results rendered as clean visual telemetry cards.
-- **Server Administration**: Lets the bot host manage chats, read messages, and reply or upload files directly from the server terminal without opening Telegram.
+- **Pure MTProto Architecture**: Built directly upon Telethon's asynchronous MTProto protocol client for native speed, full Telegram API support, and parallel multi-part file uploads (`uploader/fast_telethon.py`).
+- **Modern Python (3.12+)**: Utilizes modern Python features including PEP 701 inline f-string syntax, full type handling, and `audioop-lts` compatibility on Python 3.13+.
+- **Cookieless Scrapers & Aria2 Fallback**: Direct HTTP API extractions allow rapid media downloading without mandatory cookies, backed by smart cookie fallbacks and `aria2c` multi-connection downloading.
+- **2x Supersampled Sticker Engine**: High-fidelity quotation rendering with anti-aliasing, rounded avatar cropping, and dynamic Telegram palette colors downsampled via Lanczos filtering.
+- **Enterprise-Grade Terminal REPL**: Manage chats, monitor real-time message streams, reply, upload server files, and execute maintenance commands directly from your server shell.
 
 ---
 
-## Features
+## Key Features
 
-### 1. Artificial Intelligence & Vision
-- **Google Gemini (Flash-Lite)**: Multi-turn chat with automatic API key rotation to prevent rate limits.
-- **Multimodal Vision (`/aigv`)**: Reply to any photo, sticker, or image for visual explanation.
-- **AI Image Generation (`/draw`)**: Creates images from text prompts.
-- **Custom AI Persona (`/setstyle`)**: Switch conversational tone (casual, sarcastic, formal, etc.).
-- **AI Health Check (`/statusai`)**: Check API key status, latency, and active model.
+### 1. Quotation Bubble Generator (`/qu`)
+Converts Telegram chat messages into stickers formatted as speech bubbles (similar to Quotly) sent directly as `.webp` stickers:
+- **Single & Multi-Message Quoting**: Quote single replies (`/qu`) or combine up to 10 sequential messages (`/qu 2`, `/qu 3`, etc.).
+- **Rich Media Support**: Accurately renders text, inline emojis, photos, and existing stickers inside the quotation bubble.
+- **Reply Previews**: Automatically embeds quote reply bars with sender names and original snippets.
+- **Avatar Extraction & Fallback**: Downloads user profile photos with rounded anti-aliased borders; generates initial-letter badges when user has no photo.
+- **Ultra-HD Supersampling**: Renders graphics at 2x resolution and downscales using high-quality Lanczos resampling.
+- **Multilingual Font Stack**: Integrated fallback typography (WenQuanYi Micro Hei) for Chinese, Japanese, Korean, Arabic, and emoji characters.
 
-### 2. Universal Media Downloader
-Send any link to the chat or use `/snatch` on replied media:
-- **TikTok**: No-watermark video, original audio, and photo slide sets.
-- **Instagram**: Reels, carousels/albums, posts, and Stories.
-- **YouTube**: Videos, Shorts, and MP3 audio extraction.
-- **Twitter / X**: Highest quality video and HD images.
-- **Threads & Facebook**: Public videos, reels, and photo posts.
-- **Pinterest**: Videos, GIFs, and images.
-- **Other Platforms**: Reddit (muxed audio), Bluesky, CapCut templates, Pixiv artwork.
-- **Smart Fallback**: Integrated `aria2` multi-connection downloader with download resume.
+### 2. Group Permission Firewall (`/perm`)
+Granular permission system for bot owners and super users to control which bot capabilities are accessible per group chat:
+- **8 Distinct Feature Categories**:
+  - `downloader`: Social media extractors (TikTok, IG, YouTube, X, etc.)
+  - `mirror`: Gofile cloud uploader and link resolvers
+  - `ai`: Google Gemini chat, vision, styles, and drawing
+  - `music`: Music track search, downloader, and Shazam recognition
+  - `racing`: Formula 1 and MotoGP telemetry dashboards
+  - `quote`: `/qu` sticker quotation generator
+  - `asupan`: Random curated video clips
+  - `tools`: Utilities like `/snatch`, `/praytime`, `/tts`, and system diagnostics
+- **Mass Toggle & Exceptions**:
+  - Enable with exclusions: `/perm on exc <downloader> <mirror> off`
+  - Disable with inclusions: `/perm off exc <ai> <tools> on`
+  - Per-feature toggle: `/perm <downloader> off <asupan> on`
+- **Global Overview**: `/permlist` displays an overview matrix of permitted groups and disabled modules.
 
-### 3. Music & Audio Suite
-- **Search Music (`/msc <title>`)**: Search across YouTube, Spotify, or SoundCloud with an interactive platform switcher.
-- **Direct Download (`/msc <link>`)**: Downloads audio with full ID3 tags (artist, title, cover artwork).
-- **Shazam Recognition**: Reply to any audio or video with `/msc` to identify the song.
+### 3. Universal Media Downloader
+Send any supported media URL into the chat, and the bot automatically resolves, downloads, and sends the highest available quality media:
+- **Instagram**: Fast cookieless scraper for Reels, single posts, and multi-slide carousels (mix of photos and videos); automatic cookie fallback for private/restricted posts.
+- **TikTok**: Watermark-free MP4 videos, original audio extraction, and full-resolution photo carousel slideshows.
+- **YouTube & Shorts**: High-definition video downloads and direct MP3 audio conversion with metadata.
+- **Twitter / X**: Best-resolution MP4 downloads and complete multi-image albums.
+- **Threads & Facebook**: Public videos, Reels, and high-resolution photo posts.
+- **Pinterest**: Video pins, animated GIFs, and high-res images.
+- **Additional Platforms**: Reddit (muxed audio/video), Bluesky, CapCut templates, and Pixiv illustrations.
+- **Aria2 Acceleration**: Automated multi-connection downloads with automatic resume on network interruptions.
 
-### 4. Racing Hub (Formula 1 & MotoGP)
-- **Interactive Dashboard (`/racing`)**: Quick access to F1 and MotoGP menus.
-- **Formula 1 (`/f1`)**: Driver & constructor standings, upcoming schedules, countdowns, and race results.
-- **MotoGP (`/motogp`)**: Rider standings, sprint race, qualifying, and race results.
-- **Broadcast Cards**: Standings and timing data are rendered into visual graphics using Pillow.
+### 4. Music & Audio Suite (`/msc`)
+- **Interactive Multi-Platform Search**: Search by song name or lyrics (`/msc <title>`); switch between YouTube, Spotify, and SoundCloud sources via inline buttons.
+- **Direct Track Downloader**: Paste Spotify track URLs, YouTube music links, or SoundCloud links (`/msc <link>`) for 320kbps MP3 audio downloads.
+- **Shazam Song Recognition**: Reply to any voice note, audio file, or video clip with `/msc` or `/shazam` to identify the title, artist, album, and release date.
+- **ID3 Metadata**: Automatically embeds artist names, track titles, album info, and original album artwork into the Telegram audio document.
 
-### 5. Group Management & AI Verification Gate
+### 5. Motorsport Hub (F1 & MotoGP)
+- **Central Racing Hub (`/racing`)**: Interactive dashboard with buttons to navigate between Formula 1 and MotoGP.
+- **Formula 1 (`/f1`)**:
+  - Live World Championship Driver and Constructor standings.
+  - Season calendar with real-time countdown to Free Practice, Qualifying, Sprint, and Grand Prix.
+  - Race, Sprint, and Qualifying results with fastest lap indicators.
+  - Visual telemetry graphics generated with official F1 typography (`Formula1-Bold`, `Formula1-Wide`), driver headshots, and constructor color accents.
+- **MotoGP (`/motogp`)**:
+  - World Championship Rider standings and manufacturer points.
+  - Grand Prix and Sprint race classifications.
+  - Visual cards with manufacturer branding (Ducati, Yamaha, Honda, Aprilia, KTM, VR46, Trackhouse) and rider portraits.
+
+### 6. Artificial Intelligence & Vision
+- **Google Gemini Engine**: Powered by `gemini-3.1-flash-lite` for multi-turn chat conversations.
+- **Multi-Key API Pool**: Automatic API key rotation across multiple configured Gemini tokens to mitigate quota exhaustion.
+- **Multimodal Vision (`/aigv`)**: Reply to any image, sticker, or document with `/aigv` for visual explanations.
+- **AI Image Generation (`/draw <prompt>`)**: High-speed text-to-image synthesis.
+- **Conversational Tone (`/setstyle <style>`)**: Customize the bot's persona (casual, sarcastic, formal, technical, etc.).
+- **Diagnostics (`/statusai`)**: View latency, active model, and quota health across all configured API keys.
+
+### 7. Group Moderation & AI Join Verification Gate
 - **AI Verification Gate (`/verify on|off`)**:
-  - Automatically mutes newly joined members.
-  - Sends a deep-link to the bot's private chat.
-  - Gemini AI generates dynamic logic/human questions in English, Indonesian, or the user's preferred language.
-  - Answers are evaluated by AI for natural human understanding (not strict string matching).
-  - Unmutes upon success; auto-kicks after 3 failed attempts or timeout (default 5 minutes).
-- **Filters (`/filter`, `/stop`, `/filters`)**: Keyword auto-replies.
-- **Notes (`/save`, `/get`, `#notename`, `/notes`, `/clear`)**:
-  - Saves text or media triggered by hashtag or command.
-  - Full support for media albums (`grouped_id`) saved locally to disk.
-- **Custom Welcome (`/welcome`, `/setwelcome`)**: Formatted welcome messages with tags like `{first}`, `{username}`, `{chatname}`.
-- **Moderation Tools**: `/ban`, `/unban`, `/mute`, `/unmute`, `/kick`, and `/info`.
+  - Automatically restricts newly joined members from sending messages.
+  - Issues a private DM deep-link redirecting the user to complete a verification question.
+  - Gemini AI generates dynamic logic/human challenges in Indonesian or English.
+  - Answers are evaluated by AI for natural human comprehension.
+  - Successfully unmutes the user; auto-kicks spambots after 3 failed attempts or timeout.
+- **Keyword Auto-Responders (`/filter`)**:
+  - Trigger automated replies based on exact keywords or phrases.
+  - Preserves text, stickers, photos, voice notes, video notes, and documents.
+- **Group Notes (`/save`, `/get`, `#notename`)**:
+  - Stores text snippets or media triggered by hashtags or commands.
+  - Full support for multi-media albums (`grouped_id`) saved to server disk.
+- **Welcome Greetings (`/welcome`, `/setwelcome`)**:
+  - Customizable member greetings with dynamic template placeholders: `{first}`, `{last}`, `{fullname}`, `{username}`, `{mention}`, `{chatname}`, `{id}`.
+- **Moderation Actions**: `/ban`, `/unban`, `/mute`, `/unmute`, `/kick`, and user identity card `/info`.
 
-### 6. Cloud Mirroring (Gofile)
-- **Mirroring (`/mirror <link>` or reply to file)**:
-  - Uploads files or resolves direct URLs (Google Drive, Mediafire, Mega) straight to Gofile.io.
-  - Shows real-time ASCII progress bar with speed and ETA.
-  - Optional `GOFILE_TOKEN` to store uploads in your personal account.
+### 8. Cloud Storage Mirroring (`/mirror`)
+- **Direct Gofile Uploads**: Mirror files up to 2GB directly into Gofile.io storage.
+- **Multi-Source Ingestion**:
+  - Reply to any Telegram file, document, video, or audio with `/mirror`.
+  - Pass direct HTTP/HTTPS download links.
+  - Automatic link resolution for Google Drive, Mediafire, and Mega.nz.
+- **Real-Time Visual Telemetry**: ASCII progress bar displaying transferred size, upload rate (MB/s), elapsed time, and ETA.
+- **Gofile Account Integration**: Set `GOFILE_TOKEN` in `.env` to store mirrored files in your personal account folder.
 
-### 7. Prayer Time Alerts
-- **Daily Prayer Times (`/praytime [city]`)**: Accurate prayer times and countdown to the next prayer.
-- **Auto Adzan Scheduler**: Background loop that sends visual prayer cards and adzan audio to configured groups.
+### 9. Automated Prayer Alerts & Adzan
+- **Daily Prayer Times (`/praytime [city]`)**: Calculates exact prayer times (Subuh, Terbit, Dzuhur, Ashar, Maghrib, Isya) and shows a countdown to the next prayer.
+- **Automated Adzan Scheduler**: Background loop broadcasts visual prayer cards along with adzan audio to registered group chats at exact prayer times.
 
-### 8. Sticker Snatcher
-- **Command `/snatch` or `/kang`**: Reply to a sticker, photo, or document to add it to your bot sticker pack, or snatch entire sticker sets with `snatch_all`.
-
-### 9. Interactive Terminal CLI
-A built-in interactive console powered by `prompt-toolkit`:
-- System telemetry header (CPU, RAM, OS, Python, latency).
-- Real-time colorful tree logs for incoming messages.
-- Read messages, chat, reply, and upload local files directly from the server.
-- Silent mode toggle (`/mute` and `/unmute`) to suppress terminal logs.
-- In-place bot restart (`/restart`).
-
-### 10. Owner Chat Proxy
-- **`/chatowner` & `/stopchat`**: Lets users securely send messages to the bot owner with interactive Accept / Reject / End buttons.
-
----
-
-## Module Architecture
-
-```text
-├── main.py                     # Main bot entry point, event handlers, and terminal CLI
-├── install.sh                  # Universal system installer script
-├── requirements.txt            # Python dependencies
-├── .env.example                # Configuration template
-├── .env                        # Private credentials (chmod 600)
-│
-├── admins/                     # Group administration
-│   ├── moderation.py           # Filters, notes (with album support), welcome, ban/mute/kick
-│   └── verify.py               # AI join gate captcha challenge via DM
-│
-├── scrapers/                   # Media downloaders
-│   ├── ig.py                   # Instagram scraper
-│   ├── tiktok.py               # TikTok scraper
-│   ├── youtube.py              # YouTube scraper
-│   ├── twitter.py              # Twitter / X scraper
-│   ├── threads.py              # Threads scraper
-│   ├── facebook.py             # Facebook scraper
-│   ├── pinterest.py            # Pinterest scraper
-│   ├── spotify.py              # Spotify resolver & downloader
-│   ├── soundcloud.py           # SoundCloud scraper
-│   ├── reddit.py               # Reddit scraper
-│   ├── bluesky.py              # Bluesky scraper
-│   ├── capcut.py               # CapCut scraper
-│   ├── pixiv.py                # Pixiv scraper
-│   ├── aria2_dl.py             # Smart multi-connection aria2 downloader
-│   └── logs/                   # Debug log directory
-│
-├── racing/                     # Motorsport hub
-│   ├── racing_service.py       # F1 & MotoGP schedule and standings API
-│   ├── renderer.py             # Graphic card renderer (Pillow)
-│   ├── assets/                 # Team badges, flags, and circuit layouts
-│   └── fonts/                  # Card typography fonts
-│
-├── mirror/                     # Cloud upload & link resolvers
-│   ├── gofile_upload.py        # Gofile uploader with progress tracking
-│   ├── gofile_api.py           # Gofile API client
-│   ├── link_resolvers.py       # Direct download resolvers
-│   └── mega_dl.py              # Mega downloader
-│
-├── stickers/                   # Sticker tools
-│   └── snatcher.py             # Sticker pack scraper and converter
-│
-├── uploader/                   # Telethon upload optimizations
-│   └── fast_telethon.py        # Parallel multi-part uploader for large files
-│
-└── dbbot/                      # Local data storage
-    ├── db_chat/                # Group settings
-    ├── db_user/                # User data
-    ├── db_prayers/             # Prayer assets & schedules
-    ├── saved_media/            # Group notes media storage
-    ├── session/                # Telethon session file
-    └── logs/                   # Runtime log files
-```
+### 10. Interactive Terminal REPL Console
+Built with `prompt-toolkit` to give server administrators full control without opening a Telegram client:
+- System performance telemetry header (CPU, RAM, OS, Python version, ping).
+- Color-coded log stream for incoming messages and events.
+- Switch active chat session with `/openg <chat_id>`.
+- Read recent messages (`/read [count]`) and reply to specific IDs (`/r #[msg_id] <text>`).
+- Upload server files directly to active chats (`/upload <filepath>`).
+- Silent mode toggle (`/mute` and `/unmute`) to suppress message logs during console operations.
+- Clean process control with `/restart` and `/exit`.
 
 ---
 
-## Command Reference
+## Command Reference Matrix
 
-### General
-| Command | Description |
-| :--- | :--- |
-| `/start` | Start the bot and view the main menu |
-| `/help` | Detailed command manual |
-| `/ping` | Latency and connection check |
-| `/stats` | System stats (CPU, RAM, database info) |
-| `/info` | Display user Telegram info |
-| `/changelog` | Bot update history |
+### General & Administration
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/start` | Everyone | Display main menu and bot information | `/start` |
+| `/help` | Everyone | Complete interactive command documentation | `/help` |
+| `/ping` | Everyone | Check bot responsiveness and network latency | `/ping` |
+| `/stats` | Everyone | System telemetry (CPU, RAM, disk, bot uptime) | `/stats` |
+| `/info` | Everyone | Display Telegram user ID and profile details | `/info` or reply |
+| `/changelog` | Everyone | View bot update history and changes | `/changelog` |
+| `/addsu <id>` | Owner | Delegate Super User privileges | `/addsu 123456789` |
+| `/rmsu <id>` | Owner | Remove Super User privileges | `/rmsu 123456789` |
+| `/bl <id>` | Owner / SU | Add user to global bot blacklist | `/bl 123456789` |
+| `/unbl <id>` | Owner / SU | Remove user from blacklist | `/unbl 123456789` |
+| `/chatowner <text>` | Everyone | Send anonymous proxy message to bot owner | `/chatowner Hello admin` |
+| `/stopchat` | Everyone | End active owner proxy conversation | `/stopchat` |
 
-### AI & Vision
-| Command | Description | Example |
-| :--- | :--- | :--- |
-| `/aigm <prompt>` | Ask Google Gemini (multi-turn chat) | `/aigm Explain how async event loops work` |
-| `/aigv [prompt]` | Multimodal vision (reply to photo or sticker) | *Reply photo* `/aigv what is this?` |
-| `/draw <prompt>` | Generate an image with AI | `/draw a futuristic cyberpunk city in rain` |
-| `/setstyle <style>` | Change AI conversation tone | `/setstyle casual and witty` |
-| `/statusai` | Check AI model status and API key pool | `/statusai` |
+### Permissions Management
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/perm` | Owner / SU | View current group's feature permission status | `/perm` |
+| `/perm on` | Owner / SU | Enable all bot features in current group | `/perm on` |
+| `/perm off` | Owner / SU | Lock all bot features in current group | `/perm off` |
+| `/perm <ft> <on/off>`| Owner / SU | Toggle a specific feature category | `/perm downloader off` |
+| `/perm on exc ...` | Owner / SU | Enable all except specified features | `/perm on exc <mirror> <asupan> off` |
+| `/perm off exc ...`| Owner / SU | Disable all except specified features | `/perm off exc <ai> <tools> on` |
+| `/permlist` | Owner / SU | Display list of all configured groups | `/permlist` |
 
-### Media & Music
-| Command / Action | Description | Example |
-| :--- | :--- | :--- |
-| *Paste Link* | Auto-downloads media from 13+ social platforms | Send a TikTok / IG / YT link |
-| `/msc <title>` | Search music on YouTube, Spotify, or SoundCloud | `/msc Bohemian Rhapsody` |
-| `/msc <link>` | Download high-quality audio from a track link | `/msc https://open.spotify.com/track/...` |
-| `/msc` (*reply*) | Identify song from audio/video via Shazam | *Reply video* `/msc` |
-| `/snatch` or `/kang` | Extract media or add replied sticker to pack | *Reply sticker* `/snatch` |
-| `/vidset` | Video download format settings | `/vidset` |
-| `/asupan` | Send a random video clip from the pool | `/asupan` |
-| `/asupopt` | Category settings for video pool | `/asupopt` |
+*Available permission feature categories:* `all`, `downloader`, `mirror`, `ai`, `music`, `racing`, `quote`, `asupan`, `tools`.
 
-### Formula 1 & MotoGP
-| Command | Description | Options |
-| :--- | :--- | :--- |
-| `/racing` | Open main racing dashboard | Interactive buttons |
-| `/f1` | F1 standings, schedule, and race results | `drivers`, `constructors`, `race`, `sprint`, `quali`, `practice` |
-| `/motogp` | MotoGP standings, schedule, and results | `riders`, `race`, `sprint`, `quali`, `practice` |
+### Quotation & Stickers
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/qu` or `/q` | Everyone | Convert replied message to sticker chat bubble | *Reply to message* `/qu` |
+| `/qu <count>` | Everyone | Quote up to 10 sequential messages into one sticker | *Reply to 1st message* `/qu 3` |
+| `/qu <text>` | Everyone | Quote replied message with custom text replacement | *Reply* `/qu Edited quote` |
+| `/qu <text>` (*no reply*) | Everyone | Generate a quote bubble from your own message | `/qu Antigravity was here` |
+| `/snatch` or `/kang` | Everyone | Add replied sticker, photo, or document to your sticker pack | *Reply sticker* `/snatch` |
 
-### Cloud Mirroring
-| Command | Description | Example |
-| :--- | :--- | :--- |
-| `/mirror <url>` | Download from URL and upload to Gofile | `/mirror https://example.com/file.zip` |
-| `/mirror` (*reply*) | Upload replied Telegram file/media to Gofile | *Reply document* `/mirror` |
+### Media Downloader & Cloud Mirror
+| Action / Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| *Send Link* | Everyone | Automatically downloads media from 13+ platforms | Paste TikTok/IG/YT/X link |
+| `/mirror <link>` | Everyone | Upload URL straight to Gofile.io cloud storage | `/mirror https://example.com/file.zip` |
+| `/mirror` (*reply*) | Everyone | Upload replied Telegram file/media to Gofile.io | *Reply to video* `/mirror` |
+| `/vidset` | Everyone | Configure preferred video download resolutions | `/vidset` |
+| `/asupan` | Everyone | Fetch random curated short video clip | `/asupan` |
+
+### Music Suite
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/msc <title>` | Everyone | Search music across YouTube, Spotify, SoundCloud | `/msc Bohemian Rhapsody` |
+| `/msc <url>` | Everyone | Direct high-speed track download with ID3 tags | `/msc https://open.spotify.com/...` |
+| `/msc` or `/shazam` (*reply*) | Everyone | Identify track name, artist, and lyrics from audio/video | *Reply audio* `/msc` |
+
+### Motorsport Hub
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/racing` | Everyone | Central motorsport dashboard with quick buttons | `/racing` |
+| `/f1` | Everyone | Formula 1 standings, race schedule, and telemetry | `/f1` or `/f1 standings` |
+| `/f1 schedule` | Everyone | Upcoming Grand Prix calendar with session countdowns | `/f1 schedule` |
+| `/f1 results` | Everyone | Latest Grand Prix classification and sprint results | `/f1 results` |
+| `/motogp` | Everyone | MotoGP rider championship standings and results | `/motogp` |
+| `/motogp results` | Everyone | Latest MotoGP race and sprint classification | `/motogp results` |
+
+### AI Assistant & Vision
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/aigm <prompt>` | Everyone | Multi-turn conversation with Google Gemini AI | `/aigm How does async MTProto work?` |
+| `/aigv [prompt]` (*reply*) | Everyone | Multimodal vision analysis on replied photo/sticker | *Reply image* `/aigv What is this?` |
+| `/draw <prompt>` | Everyone | Generate visual images from textual descriptions | `/draw cyberpunk neon city in rain` |
+| `/setstyle <style>`| Everyone | Switch conversational persona (casual, sarcastic, etc.) | `/setstyle technical and concise` |
+| `/statusai` | Everyone | Inspect Gemini API keys, latency, and model quota | `/statusai` |
+
+### Group Moderation & Verification
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/verify <on/off>` | Admin | Enable/disable AI-powered join verification gate | `/verify on` |
+| `/filter <word> <reply>` | Admin | Set keyword auto-reply (text or replied media) | `/filter rules Read pinned message` |
+| `/stop <word>` | Admin | Delete an existing keyword filter | `/stop rules` |
+| `/filters` | Admin | List all active group filters | `/filters` |
+| `/save <name> <text>` | Admin | Save group note with disk media/album support | *Reply album* `/save price` |
+| `/get <name>` or `#name` | Everyone | Retrieve saved group note or album | `#price` or `/get price` |
+| `/notes` | Everyone | List all available notes in the group | `/notes` |
+| `/clear <name>` | Admin | Delete a group note and its stored media files | `/clear price` |
+| `/welcome <on/off>` | Admin | Toggle welcome greeting for new members | `/welcome on` |
+| `/setwelcome <text>`| Admin | Set custom welcome greeting (supports `{first}`, etc.) | `/setwelcome Welcome {first}!` |
+| `/resetwelcome` | Admin | Reset welcome message to default template | `/resetwelcome` |
+| `/ban [reply/id]` | Admin | Ban member from group | `/ban @spammer` |
+| `/unban [id]` | Admin | Remove ban from user | `/unban 123456789` |
+| `/mute [reply/id]` | Admin | Restrict user from sending messages | `/mute @troll` |
+| `/unmute [reply/id]`| Admin | Unmute user in group | `/unmute @troll` |
+| `/kick [reply/id]` | Admin | Remove user from group | `/kick @inactive` |
 
 ### Prayer Times
-| Command | Description | Example |
-| :--- | :--- | :--- |
-| `/praytime [city]` | Show 5 daily prayer times & next prayer countdown | `/praytime Jakarta` |
-
-### Group Moderation (Admins)
-| Command | Description | Example |
-| :--- | :--- | :--- |
-| `/verify on\|off` | Toggle AI captcha gate for new members | `/verify on` |
-| `/filter <trigger> <text>` | Add keyword auto-reply | `/filter rules Check pinned message!` |
-| `/stop <trigger>` | Remove keyword auto-reply | `/stop rules` |
-| `/stopall` | Remove all filters in group | `/stopall` |
-| `/filters` | List all active filters | `/filters` |
-| `/save <name> <text>` | Save note (supports text, media, and albums) | `/save info Server IP: 1.2.3.4` |
-| `/get <name>` or `#name` | Retrieve a note | `/get info` or `#info` |
-| `/notes` | List all notes in the group | `/notes` |
-| `/clear <name>` | Delete a note | `/clear info` |
-| `/notereply on\|off` | Toggle reply tag on note responses | `/notereply on` |
-| `/welcome on\|off` | Enable/disable welcome message | `/welcome on` |
-| `/setwelcome <text>` | Set welcome message format | `/setwelcome Welcome {mention}!` |
-| `/resetwelcome` | Reset welcome message to default | `/resetwelcome` |
-| `/ban`, `/unban` | Ban or unban group member | *Reply user* `/ban` |
-| `/mute`, `/unmute` | Mute or unmute group member | *Reply user* `/mute` |
-| `/kick` | Kick member from group | *Reply user* `/kick` |
-
-### Owner Contact
-| Command | Description |
-| :--- | :--- |
-| `/chatowner` | Request a chat session with the bot owner (private chat only) |
-| `/stopchat` | End active chat session with the owner |
+| Command | Permission | Description | Example |
+| :--- | :--- | :--- | :--- |
+| `/praytime [city]` | Everyone | Display prayer times schedule and next countdown | `/praytime Jakarta` |
 
 ---
 
-## Terminal CLI Usage
+## Terminal CLI & Interactive Console
 
-When running the bot directly in your server terminal or via tmux, you can manage conversations interactively:
+The bot includes an interactive server console powered by `prompt_toolkit`. It can be run directly (foreground/tmux) or attached to a background **systemd service** without interrupting or stopping the bot.
+
+### Safe Attach Mode via Unix Domain Socket (`./attach.sh`)
+When running as a background daemon or systemd service (`botwikwik.service` / `telegram-bot.service`):
+- **Clean Systemd Journal**: Systemd and `journalctl` receive only clean, structured text logs without raw ANSI cursor movements or prompt pollution (`>`).
+- **Interactive Attach via Socket**: Run `./attach.sh` anytime from your server terminal to attach directly to the running bot session via Unix Domain Socket (`/tmp/tgbot_interactive.sock`).
+- **Clean Console**: The attached console displays chat interactions, notifications, and commands without being flooded by raw scraper debug traces.
+- **Non-Interrupting Input**: Powered by `prompt_toolkit.patch_stdout`, incoming notifications render cleanly above the prompt without scrambling or interrupting what you are currently typing.
+- **Safe Detach**: Exit anytime using `/detach`, `Ctrl+C`, or closing your terminal window. The bot continues running in the background with zero interruption!
 
 ```text
- █▀▀█ 
- █▄▄▀ 
- █  █   OS: Linux 6.6 (x86_64) · CPU: 12% · RAM: 2.4 GB / 8.0 GB
- ▀  ▀   Python: 3.12 · Telethon: 1.36.0 · Bot: @Plendes_bot · Ping: 42ms
+  ▄██████▄    Radp Bot CLI v2.7.0
+  ██    ██    Owner · 1993356306
+  ███████▀    gemini-3.1-flash-lite · Telethon
+  ██  ▀██▄    ~/bokep
+  ██    ██
+  ▀▀    ▀▀
 ────────────────────────────────────────────────────────────────────────────────
-> 
 ```
 
-### CLI Commands
-| Command | Action |
-| :--- | :--- |
-| `/list` | Show all stored chats and groups |
-| `/openg <index/name/id>` | Open an active chat session |
-| `/read [count]` | Read the last N messages in the active chat (default: 10) |
-| `/r #[id] <message>` | Reply to a specific message ID in the active chat |
-| `/close` | Close the currently active chat session |
-| `/mute` or `/notif off` | Silence real-time message logs in the terminal |
-| `/unmute` or `/notif on` | Restore real-time message logs in the terminal |
-| `/restart` | Restart the bot in-place |
-| `/exit` or `/stop` | Gracefully shut down the bot |
-
-### Sending Messages & Local Files
-- **Text Message**: Open a chat with `/openg`, type your message, and hit **Enter**.
-- **Send Local File**: Enter the absolute or relative file path, with an optional caption:
-  ```bash
-  > /home/user/document.pdf Here is the report
-  > "/path with spaces/photo.jpg" Photo caption
-  ```
-  Files larger than 20 MB are automatically uploaded via `fast_telethon`.
+### Server Console Commands:
+- `/list` - List all known group chats, channels, and private conversations with their Telegram IDs.
+- `/openg <chat_id>` - Switch active chat session to target chat ID (e.g., `/openg -100123456789`).
+- `<text>` - Type any message without command prefix to send it directly into the currently opened chat.
+- `/read [count]` - Fetch and display the last `count` messages (default: 10) from the active chat.
+- `/r #[msg_id] <text>` - Reply to a specific message ID in the active chat (e.g., `/r #4521 Hello there!`).
+- `<filepath> [caption]` - Upload a photo, video, audio, or document directly from the server disk into the active chat.
+- `/mute` / `/unmute` - Toggle real-time incoming chat message stream in the console.
+- `/detach` - Safely detach and leave the console while the bot keeps running in the background.
+- `/restart` - In-place graceful restart of the bot process.
+- `/stop` or `/exit` - Stop the bot process (requires confirmation when in attached mode).
 
 ---
 
+<<<<<<< Updated upstream
 ## Installation & Setup
 (Automatic install still buggy, i dont have time to fix it now, so use manual)
+=======
+## Project Architecture
+>>>>>>> Stashed changes
 
-### Prerequisites
-- **OS**: Linux (Debian, Ubuntu, Arch, Fedora, Alpine, openSUSE, Void), Android Termux, or macOS.
-- **Python**: Version `3.10` or higher.
-- **System Packages**: `ffmpeg`, `aria2`, `tmux`, `git`, `curl`, `build-essential`.
+```text
+├── main.py                     # Bot entrypoint, command router, events, and terminal CLI
+├── attach.sh                   # Quick attach launcher to bot interactive console
+├── attach.py                   # Interactive console client via Unix domain socket (IPC)
+├── install.sh                  # Universal system installer script
+├── requirements.txt            # Python dependencies
+├── .env.example                # Environment configuration template
+├── .env                        # Active credentials (chmod 600)
+│
+├── admins/                     # Group administration & security
+│   ├── moderation.py           # Filters, notes (with album support), welcome, ban/mute/kick
+│   └── verify.py               # AI join verification gate challenge via DM
+│
+├── scrapers/                   # Universal media extractors
+│   ├── ig.py                   # Instagram scraper (cookieless + cookie fallback)
+│   ├── tiktok.py               # TikTok watermark-free video & photo slideshow extractor
+│   ├── youtube.py              # YouTube video, Shorts, Community posts, and audio extractor
+│   ├── twitter.py              # Twitter / X media downloader
+│   ├── threads.py              # Threads post & video extractor
+│   ├── facebook.py             # Facebook public videos & Reels downloader
+│   ├── pinterest.py            # Pinterest image, GIF, and video downloader
+│   ├── spotify.py              # Spotify track resolver and audio downloader
+│   ├── soundcloud.py           # SoundCloud scraper
+│   ├── reddit.py               # Reddit video & muxed audio downloader
+│   ├── bluesky.py              # Bluesky media scraper
+│   ├── capcut.py               # CapCut template downloader
+│   ├── pixiv.py                # Pixiv illustration scraper
+│   ├── aria2_dl.py             # Aria2 multi-connection download accelerator
+│   └── logs/                   # Scraper runtime debug logs
+│
+├── stickers/                   # Sticker generation suite
+│   ├── quote.py                # 2x supersampled Quotly-style sticker bubble renderer
+│   ├── snatcher.py             # Telegram sticker pack scraper and kang tool
+│   └── fonts/                  # Fallback multilingual fonts (wqy-microhei)
+│
+├── racing/                     # Motorsport telemetry hub
+│   ├── racing_service.py       # F1 & MotoGP API client for standings & schedules
+│   ├── renderer.py             # Visual telemetry card graphic generator (Pillow)
+│   ├── assets/                 # Team badges, manufacturer logos, and driver headshots
+│   └── fonts/                  # Official Formula1 and MotoGP display typography
+│
+├── mirror/                     # Cloud mirror & link resolvers
+│   ├── gofile_upload.py        # Gofile uploader with ASCII progress bar
+│   ├── gofile_api.py           # Gofile API integration client
+│   ├── link_resolvers.py       # Direct download resolvers (GDrive, Mediafire)
+│   └── mega_dl.py              # Mega.nz link extractor & downloader
+│
+├── uploader/                   # Telethon MTProto upload acceleration
+│   └── fast_telethon.py        # Parallel multipart chunk uploader for large files
+│
+└── dbbot/                      # Persistent runtime storage
+    ├── db_chat/                # Group permissions, filters, notes, verify settings
+    ├── db_user/                # AI styles, blacklist, special users, chat sessions
+    ├── db_prayers/             # Prayer schedules and adzan assets
+    ├── cookies/                # Optional browser cookies for fallback scrapers
+    ├── saved_media/            # Group notes & filter media assets
+    ├── session/                # Telethon MTProto authentication session file
+    └── logs/                   # Log file (bot.log)
+```
 
 ---
 
-### Option 1: Quick Setup (`install.sh`)
+## System Requirements & Distro Support
 
-An interactive universal setup script is included:
+- **Python Version**: Python 3.12 or newer (`3.12`, `3.13`, `3.14+`).
+- **External Binaries**: `ffmpeg`, `aria2c`, `tmux`, `git`, `curl`.
+
+### Tested Linux Distributions:
+| Distribution | Package Manager | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **Ubuntu 24.04+ (Noble)** | `apt` |  Fully Tested | Recommended distribution (ships with Python 3.12+) |
+| **Debian 12+ / 13** | `apt` |  Fully Tested | Requires Python >= 3.12 (standard on Debian 13 / backports) |
+| **Alpine Linux (latest)** | `apk` |  Fully Tested | Uses musl wheels; automatically sets up `audioop-lts` |
+| **Fedora 40+ / Rawhide** | `dnf` |  Fully Tested | Uses official Fedora Python 3.12/3.13+ packages |
+| **Arch Linux / Manjaro** | `pacman` |  Fully Tested | Rolling release with latest Python |
+| **openSUSE Tumbleweed/Leap**| `zypper` |  Fully Tested | Tested with Python 3.12 |
+| **Void Linux** | `xbps` |  Fully Tested | Tested with Python 3.12 |
+| **Android Termux** | `pkg` |  Fully Tested | Uses native clang & Termux python runtime |
+| **macOS** | `brew` |  Fully Tested | Requires Homebrew (`brew install python@3.12`) |
+
+---
+
+## Installation & Quick Start
+
+### Automated Installer (`install.sh`)
+
+Clone the repository and run the universal installer:
 
 ```bash
-git clone https://github.com/DwiPrdn/Dwi-Bot-Tele-.git
-cd Dwi-Bot-Tele-
+git clone https://github.com/Whizzky18/bokep.git
+cd bokep
 chmod +x install.sh
 ./install.sh
 ```
 
-The script will:
-1. Detect your operating system and package manager.
-2. Install required system packages (`ffmpeg`, `aria2`, `tmux`, `python3-venv`, etc.).
-3. Create a Python virtual environment (`venv`) and install `requirements.txt`.
-4. Walk you through configuring your `.env` file.
-5. Create tmux launcher scripts or register a `systemd` service.
+The installer automatically detects your operating system, installs required packages (`ffmpeg`, `aria2`, `tmux`, `procps`), sets up an isolated Python virtual environment, installs dependencies from `requirements.txt`, configures `.env`, and generates process runner scripts.
+
+#### Unattended / Non-Interactive Mode (`-y`)
+For automated server deployments, Docker containers, or scripts, pass `-y` to run non-interactively:
+
+```bash
+API_ID=12345678 \
+API_HASH="your_api_hash" \
+BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" \
+BOT_USERNAME="YourBotUsername" \
+OWNER_ID=1993356306 \
+./install.sh -y
+```
+
+### CLI Flags Reference
+
+| Flag | Description |
+| :--- | :--- |
+| `-y`, `--yes`, `--non-interactive` | Run installation without prompting; uses environment variables or existing `.env` values as defaults |
+| `--no-venv` | Skip creating a Python virtual environment and install dependencies into system Python |
+| `--start` | Automatically launch the bot in the background via tmux immediately after installation finishes |
+| `-h`, `--help` | Display installer help message and options |
 
 ---
 
-### Option 2: Manual Setup
+### Managing Bot Background Process
 
-#### 1. Install System Dependencies
-
-- **Debian / Ubuntu**:
-  ```bash
-  sudo apt-get update && sudo apt-get install -y python3 python3-pip python3-venv ffmpeg aria2 tmux git
-  ```
-- **Arch Linux**:
-  ```bash
-  sudo pacman -Sy python python-pip ffmpeg aria2 tmux git base-devel
-  ```
-- **Fedora**:
-  ```bash
-  sudo dnf install -y python3 python3-pip ffmpeg aria2 tmux git
-  ```
-- **Termux**:
-  ```bash
-  pkg update && pkg install -y python ffmpeg aria2 tmux git clang make
-  ```
-
-#### 2. Create Virtual Environment & Install Modules
+The installer creates management scripts in the bot root directory:
 
 ```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install --upgrade pip setuptools wheel
-pip install -r requirements.txt
+./start.sh    # Starts the bot in a background tmux session ('bot')
+./status.sh   # Inspects process status, PID, CPU/RAM usage, and recent logs
+./attach.sh   # Opens interactive terminal console (detach using Ctrl+B then D)
+./restart.sh  # Restarts the bot process
+./stop.sh     # Safely terminates the bot process and cleans up
 ```
 
-#### 3. Create Runtime Folders
+---
 
+### Production Setup via Systemd
+
+For 24/7 background production on Linux servers, choose **Option 2 (systemd)** during `./install.sh` or create `/etc/systemd/system/telegram-bot.service`:
+
+```ini
+[Unit]
+Description=Telegram Multifunction Bot
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=youruser
+WorkingDirectory=/path/to/bokep
+ExecStart=/bin/bash -c "tail -f /dev/null | /path/to/bokep/venv/bin/python3 /path/to/bokep/main.py"
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=10
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Manage the systemd service:
 ```bash
-mkdir -p dbbot/logs dbbot/session dbbot/db_chat dbbot/db_user dbbot/saved_media downloads
+sudo systemctl daemon-reload
+sudo systemctl enable --now telegram-bot
+sudo systemctl status telegram-bot
+sudo journalctl -u telegram-bot -f
 ```
 
-#### 4. Configure Environment
+---
 
-```bash
-cp .env.example .env
-chmod 600 .env
-nano .env
-```
+### Manual Setup
+
+If you prefer setting up the bot manually:
+
+1. **Install System Dependencies**:
+   ```bash
+   # Ubuntu/Debian
+   sudo apt-get update && sudo apt-get install -y python3 python3-pip python3-venv ffmpeg aria2 git tmux procps fonts-wqy-microhei
+   ```
+
+2. **Create Virtual Environment**:
+   ```bash
+   python3 -m venv venv
+   source venv/bin/activate
+   pip install --upgrade pip setuptools wheel
+   pip install -r requirements.txt
+   ```
+
+3. **Configure Environment**:
+   ```bash
+   cp .env.example .env
+   chmod 600 .env
+   nano .env
+   ```
+
+4. **Launch Bot**:
+   ```bash
+   python3 main.py
+   ```
 
 ---
 
 ## Environment Configuration (`.env`)
 
-Edit `.env` with your credentials:
+Create `.env` in the bot's root directory:
 
-```ini
+```env
 # ==========================================
 # Telegram API Credentials
-# Get these from: https://my.telegram.org/apps
+# Dapatkan dari https://my.telegram.org/apps
 # ==========================================
-API_ID=12345678
-API_HASH=abcdef0123456789abcdef0123456789
+API_ID=37157919
+API_HASH=e6712f0d02d472dbeaa4ec8fae26eacb
 
 # ==========================================
 # Telegram Bot Configuration
-# Get this from @BotFather
+# Dapatkan dari @BotFather di Telegram
 # ==========================================
-BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrSTUvwxYZ
-BOT_USERNAME=Plendes_bot
+BOT_TOKEN=123456789:ABCDEF...
+BOT_USERNAME=YourBot_Username
 BOT_ID=123456789
 
 # ==========================================
-# Owner Configuration (Numeric User ID)
-# Get your ID from @userinfobot
+# Owner Configuration
+# ID numerik akun Telegram pemilik bot
 # ==========================================
-OWNER_ID=987654321
+OWNER_ID=1993356306
 
 # ==========================================
-# AI Service Keys
+# AI Service Keys (Google Gemini)
+# Dapatkan dari https://aistudio.google.com/app/apikey
+# Pisahkan dengan koma untuk multi-key pool rotation
 # ==========================================
-# Google Gemini API Keys (comma-separated for key rotation)
-# Get keys from: https://aistudio.google.com/app/apikey
 GEMINI_KEYS=AIzaSyA...,AIzaSyB...
 MODEL_NAME=gemini-3.1-flash-lite
 
 # ==========================================
-# Storage & Mirror (Optional)
+# Cloud Mirror (Gofile.io) - Opsional
+# Token akun Gofile (kosongkan jika guest upload)
 # ==========================================
 GOFILE_TOKEN=
+
+# ==========================================
+# Direktori Basis Bot (Opsional)
+# ==========================================
 BASE_PATH=
 ```
 
 ---
 
+<<<<<<< Updated upstream
 ## Running the Bot
 
 ### Using Tmux (Recommended)
@@ -442,3 +591,9 @@ Some command is doesn't works, i will fix that later
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+=======
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+Feel free to contribute, open issues, or submit pull requests on GitHub.
+>>>>>>> Stashed changes

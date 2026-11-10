@@ -22,7 +22,13 @@ database/
 *.sqlite
 *.sqlite3
 verify_recent_questions.json
-
+admins/dbbot/*
+admin/__pycache__
+scrapers/__pycache__
+mirror/__pycache__
+uploader/__pycache__
+stickers/__pycache__
+racing/__pycache__
 # --- Downloads & Cache ---
 downloads/
 google/
@@ -40,6 +46,8 @@ scrapers/logs/*
 # --- Screenshots & Temp Images in Root ---
 hi.png
 hi2.png
+download.jpg
+sticker.jpg
 
 # --- Python Bytecode & Cache (All Modules & Submodules) ---
 __pycache__/
@@ -68,7 +76,8 @@ wheels/
 .installed.cfg
 *.egg
 
-# --- Virtual Environments ---
+# --- virtual environments & backups ---
+backup/
 .env/
 .venv/
 env/
