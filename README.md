@@ -51,8 +51,7 @@ An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTPr
 
 ## Key Features
 
-### 1. Quotation Bubble Generator (`/qu`) [WIP]
-Target for this feature:
+### 1. Quotation Bubble Generator (`/qu`)
 Converts Telegram chat messages into stickers formatted as speech bubbles (similar to Quotly) sent directly as `.webp` stickers:
 - **Single & Multi-Message Quoting**: Quote single replies (`/qu`) or combine up to 10 sequential messages (`/qu 2`, `/qu 3`, etc.).
 - **Rich Media Support**: Accurately renders text, inline emojis, photos, and existing stickers inside the quotation bubble.
@@ -95,8 +94,7 @@ Send any supported media URL into the chat, and the bot automatically resolves, 
 - **Shazam Song Recognition**: Reply to any voice note, audio file, or video clip with `/msc` or `/shazam` to identify the title, artist, album, and release date.
 - **ID3 Metadata**: Automatically embeds artist names, track titles, album info, and original album artwork into the Telegram audio document.
 
-### 5. Motorsport Hub (F1 & MotoGP) [WIP]
-Target:
+### 5. Motorsport Hub (F1 & MotoGP)
 - **Central Racing Hub (`/racing`)**: Interactive dashboard with buttons to navigate between Formula 1 and MotoGP.
 - **Formula 1 (`/f1`)**:
   - Live World Championship Driver and Constructor standings.
@@ -116,8 +114,7 @@ Target:
 - **Conversational Tone (`/setstyle <style>`)**: Customize the bot's persona (casual, sarcastic, formal, technical, etc.).
 - **Diagnostics (`/statusai`)**: View latency, active model, and quota health across all configured API keys.
 
-### 7. Group Moderation & AI Join Verification Gate[WIP]
-Target:
+### 7. Group Moderation & AI Join Verification Gate
 - **AI Verification Gate (`/verify on|off`)**:
   - Automatically restricts newly joined members from sending messages.
   - Issues a private DM deep-link redirecting the user to complete a verification question.
@@ -134,8 +131,7 @@ Target:
   - Customizable member greetings with dynamic template placeholders: `{first}`, `{last}`, `{fullname}`, `{username}`, `{mention}`, `{chatname}`, `{id}`.
 - **Moderation Actions**: `/ban`, `/unban`, `/mute`, `/unmute`, `/kick`, and user identity card `/info`.
 
-### 8. Cloud Storage Mirroring (`/mirror`) [WIP]
-Target:
+### 8. Cloud Storage Mirroring (`/mirror`)
 - **Direct Gofile Uploads**: Mirror files up to 2GB directly into Gofile.io storage.
 - **Multi-Source Ingestion**:
   - Reply to any Telegram file, document, video, or audio with `/mirror`.
@@ -157,7 +153,6 @@ Built with `prompt-toolkit` to give server administrators full control without o
 - Upload server files directly to active chats (`/upload <filepath>`).
 - Silent mode toggle (`/mute` and `/unmute`) to suppress message logs during console operations.
 - Clean process control with `/restart` and `/exit`.
-(Some feature still suck)
 
 ---
 
@@ -589,7 +584,7 @@ Have permission issue? Use sudo python3 main.py for run the bot script
 Notes
 ---
 
-Some command is doesn't works, i will fix that later
+Some Feature Still WIP
 
 ---
 
