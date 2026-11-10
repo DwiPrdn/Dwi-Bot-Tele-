@@ -558,7 +558,7 @@ Tmux lets the bot run continuously in the background while still allowing you to
 
 ```bash
 ./start.sh     # Starts bot in a background tmux session named 'bot'
-./attach.sh    # Attaches to the interactive console
+./attach.sh  / python3 attach.py  # Attaches to the interactive console
 ./status.sh    # Checks status, PID, memory, and recent logs
 ./restart.sh   # Restarts the session
 ./stop.sh      # Stops the bot
