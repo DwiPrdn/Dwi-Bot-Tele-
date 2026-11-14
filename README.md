@@ -406,7 +406,7 @@ API_ID=12345678 \
 API_HASH="your_api_hash" \
 BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" \
 BOT_USERNAME="YourBotUsername" \
-OWNER_ID=1993356306 \
+OWNER_ID=123456790 \
 ./install.sh -y
 ```
 
@@ -526,7 +526,7 @@ BOT_ID=123456789
 # Owner Configuration
 # ID numerik akun Telegram pemilik bot
 # ==========================================
-OWNER_ID=1993356306
+OWNER_ID=1234567890
 
 # ==========================================
 # AI Service Keys (Google Gemini)
