@@ -41,9 +41,10 @@ An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTPr
 
 ## Core Highlights
 
-- **Pure MTProto Architecture**: Built directly upon Telethon's asynchronous MTProto protocol client for native speed, full Telegram API support, and parallel multi-part file uploads (`uploader/fast_telethon.py`).
-- **Modern Python (3.12+)**: Utilizes modern Python features including PEP 701 inline f-string syntax, full type handling, and `audioop-lts` compatibility on Python 3.13+.
-- **Cookieless Scrapers & Aria2 Fallback**: Direct HTTP API extractions allow rapid media downloading without mandatory cookies, backed by smart cookie fallbacks and `aria2c` multi-connection downloading.
+- **High-Throughput MTProto Engine (`uvloop` + `cryptg`)**: Built directly upon Telethon's asynchronous MTProto protocol with a pre-warmed, persistent 16-connection pipelined upload pool (`uploader/fast_telethon.py`), TCP socket tuning, and full parallel album/carousel uploading (including >10 media chunking).
+- **Modern Python (3.12+)**: Utilizes modern Python features including PEP 701 inline f-string syntax, full type handling, and `audioop-lts` compatibility on Python 3.13 / 3.14+.
+- **Native Direct Scrapers & Persistent Aria2 Daemon**: Cookieless direct HTTP/SSR extractions (including a 100% API-less, library-less native TikTok scraper) paired with a persistent 16-concurrency `aria2c` JSON-RPC daemon and keep-alive `aiohttp` fallback.
+- **Context-Aware Gemini 3.5 AI Helper**: Rich Telegram HTML rendering (headings, code blocks, tables, blockquotes, spoilers) backed by per-chat isolated SQLite WAL memory so the AI can search & assist live group conversations.
 - **2x Supersampled Sticker Engine**: High-fidelity quotation rendering with anti-aliasing, rounded avatar cropping, and dynamic Telegram palette colors downsampled via Lanczos filtering.
 - **Enterprise-Grade Terminal REPL**: Manage chats, monitor real-time message streams, reply, upload server files, and execute maintenance commands directly from your server shell.
 
@@ -80,13 +81,13 @@ Granular permission system for bot owners and super users to control which bot c
 ### 3. Universal Media Downloader
 Send any supported media URL into the chat, and the bot automatically resolves, downloads, and sends the highest available quality media:
 - **Instagram**: Fast cookieless scraper for Reels, single posts, and multi-slide carousels (mix of photos and videos); automatic cookie fallback for private/restricted posts.
-- **TikTok**: Watermark-free MP4 videos, original audio extraction, and full-resolution photo carousel slideshows.
+- **TikTok**: 100% native direct SSR scraper (no third-party API limits, no `yt-dlp`) supporting watermark-free HD H.264 MP4 videos and parallel full-resolution photo carousel slideshows.
 - **YouTube & Shorts**: High-definition video downloads and direct MP3 audio conversion with metadata.
 - **Twitter / X**: Best-resolution MP4 downloads and complete multi-image albums.
-- **Threads & Facebook**: Public videos, Reels, and high-resolution photo posts.
+- **Threads & Facebook**: Cookieless extraction for public videos, Reels, and high-resolution photo posts.
 - **Pinterest**: Video pins, animated GIFs, and high-res images.
 - **Additional Platforms**: Reddit (muxed audio/video), Bluesky, CapCut templates, and Pixiv illustrations.
-- **Aria2 Acceleration**: Automated multi-connection downloads with automatic resume on network interruptions.
+- **Persistent Aria2 Daemon & Fast MTProto Uploads**: Shared `aria2c` JSON-RPC daemon (up to 16 concurrent multi-connection downloads, 128MB disk cache) paired with a pre-warmed 16-connection pipelined Telethon upload pool for near-instant single and album delivery.
 
 ### 4. Music & Audio Suite (`/msc`)
 - **Interactive Multi-Platform Search**: Search by song name or lyrics (`/msc <title>`); switch between YouTube, Spotify, and SoundCloud sources via inline buttons.
@@ -107,9 +108,11 @@ Send any supported media URL into the chat, and the bot automatically resolves, 
   - Visual cards with manufacturer branding (Ducati, Yamaha, Honda, Aprilia, KTM, VR46, Trackhouse) and rider portraits.
 
 ### 6. Artificial Intelligence & Vision
-- **Google Gemini Engine**: Powered by `gemini-3.1-flash-lite` for multi-turn chat conversations.
+- **Google Gemini 3.5 Engine**: Powered by `gemini-3.5-flash-lite` with automatic 3.x fallback (`gemini-3.1-flash-lite` → `gemini-3.5-flash` → `gemini-3-flash-preview`), stale keep-alive socket auto-retry, and resilient backoff.
+- **Live Group & Chat Helper (`admins/chat_memory.py`)**: Per-chat isolated SQLite WAL message archive (`chat_memory.db`, up to 5,000 messages per chat) lets `/aigm` summarize recent discussions, locate past messages/media by keyword or sender, read replied messages, and return clickable Telegram supergroup jump links.
+- **Rich Telegram HTML Output**: Automatically converts Gemini output into clean Telegram HTML with headings, bold/italic/underline/strikethrough/spoilers, syntax-highlighted fenced code blocks, aligned monospace tables, short & expandable blockquotes, clickable links, and preserved numbered lists.
 - **Multi-Key API Pool**: Automatic API key rotation across multiple configured Gemini tokens to mitigate quota exhaustion.
-- **Multimodal Vision (`/aigv`)**: Reply to any image, sticker, or document with `/aigv` for visual explanations.
+- **Multimodal Vision (`/aigv` & `/aigm`)**: Reply to any image, video, sticker, or document for visual analysis.
 - **AI Image Generation (`/draw <prompt>`)**: High-speed text-to-image synthesis.
 - **Conversational Tone (`/setstyle <style>`)**: Customize the bot's persona (casual, sarcastic, formal, technical, etc.).
 - **Diagnostics (`/statusai`)**: View latency, active model, and quota health across all configured API keys.
@@ -121,9 +124,9 @@ Send any supported media URL into the chat, and the bot automatically resolves, 
   - Gemini AI generates dynamic logic/human challenges in Indonesian or English.
   - Answers are evaluated by AI for natural human comprehension.
   - Successfully unmutes the user; auto-kicks spambots after 3 failed attempts or timeout.
-- **Keyword Auto-Responders (`/filter`)**:
-  - Trigger automated replies based on exact keywords or phrases.
-  - Preserves text, stickers, photos, voice notes, video notes, and documents.
+- **Precision Keyword Auto-Responders (`/filter`)**:
+  - Whole-word Unicode boundary matching (`(?<!\w)...(?!\w)`) prevents false triggers on partial substrings or embedded URLs (e.g., `ampun` will not trigger on `kampung`), with optional `exact:`, `prefix:`, and `contains:` prefixes.
+  - Preserves text, stickers, photos, voice notes, video notes, documents, and media albums.
 - **Group Notes (`/save`, `/get`, `#notename`)**:
   - Stores text snippets or media triggered by hashtags or commands.
   - Full support for multi-media albums (`grouped_id`) saved to server disk.
@@ -272,8 +275,8 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 
 ```text
   ▄██████▄    Radp Bot CLI v2.7.0
-  ██    ██    Owner · 1993356306
-  ███████▀    gemini-3.1-flash-lite · Telethon
+  ██    ██    Owner · 1234567890
+  ███████▀    gemini-3.5-flash-lite · Telethon
   ██  ▀██▄    ~/bokep
   ██    ██
   ▀▀    ▀▀
@@ -294,15 +297,10 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 
 ---
 
-<<<<<<< Updated upstream
-## Installation & Setup
-(Automatic install still buggy, i dont have time to fix it now, so use manual)
-=======
 ## Project Architecture
->>>>>>> Stashed changes
 
 ```text
-├── main.py                     # Bot entrypoint, command router, events, and terminal CLI
+├── main.py                     # Bot entrypoint, command router, events, uvloop & terminal CLI
 ├── attach.sh                   # Quick attach launcher to bot interactive console
 ├── attach.py                   # Interactive console client via Unix domain socket (IPC)
 ├── install.sh                  # Universal system installer script
@@ -310,16 +308,17 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 ├── .env.example                # Environment configuration template
 ├── .env                        # Active credentials (chmod 600)
 │
-├── admins/                     # Group administration & security
-│   ├── moderation.py           # Filters, notes (with album support), welcome, ban/mute/kick
-│   └── verify.py               # AI join verification gate challenge via DM
+├── admins/                     # Group administration, security & AI memory
+│   ├── moderation.py           # Word-boundary filters, notes (with album support), welcome, ban/mute/kick
+│   ├── verify.py               # AI join verification gate challenge via DM
+│   └── chat_memory.py          # Per-chat isolated SQLite WAL message archive & AI group-helper context
 │
 ├── scrapers/                   # Universal media extractors
 │   ├── ig.py                   # Instagram scraper (cookieless + cookie fallback)
-│   ├── tiktok.py               # TikTok watermark-free video & photo slideshow extractor
+│   ├── tiktok.py               # Native API-less TikTok SSR video & parallel photo slideshow scraper
 │   ├── youtube.py              # YouTube video, Shorts, Community posts, and audio extractor
 │   ├── twitter.py              # Twitter / X media downloader
-│   ├── threads.py              # Threads post & video extractor
+│   ├── threads.py              # Cookieless Threads post, carousel & video extractor
 │   ├── facebook.py             # Facebook public videos & Reels downloader
 │   ├── pinterest.py            # Pinterest image, GIF, and video downloader
 │   ├── spotify.py              # Spotify track resolver and audio downloader
@@ -328,7 +327,7 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 │   ├── bluesky.py              # Bluesky media scraper
 │   ├── capcut.py               # CapCut template downloader
 │   ├── pixiv.py                # Pixiv illustration scraper
-│   ├── aria2_dl.py             # Aria2 multi-connection download accelerator
+│   ├── aria2_dl.py             # Persistent aria2c JSON-RPC daemon (16 concurrent downloads + aiohttp fallback)
 │   └── logs/                   # Scraper runtime debug logs
 │
 ├── stickers/                   # Sticker generation suite
@@ -349,11 +348,11 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 │   └── mega_dl.py              # Mega.nz link extractor & downloader
 │
 ├── uploader/                   # Telethon MTProto upload acceleration
-│   └── fast_telethon.py        # Parallel multipart chunk uploader for large files
+│   └── fast_telethon.py        # Pre-warmed 16-conn pipelined MTProto uploader (single & >10 album support)
 │
 └── dbbot/                      # Persistent runtime storage
-    ├── db_chat/                # Group permissions, filters, notes, verify settings
-    ├── db_user/                # AI styles, blacklist, special users, chat sessions
+    ├── db_chat/                # Group permissions, filters, notes, verify settings & chat_memory.db
+    ├── db_user/                # AI history, styles, blacklist, special users, chat sessions
     ├── db_prayers/             # Prayer schedules and adzan assets
     ├── cookies/                # Optional browser cookies for fallback scrapers
     ├── saved_media/            # Group notes & filter media assets
@@ -376,14 +375,16 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 | **Alpine Linux (latest)** | `apk` |  Fully Tested | Uses musl wheels; automatically sets up `audioop-lts` |
 | **Fedora 40+ / Rawhide** | `dnf` |  Fully Tested | Uses official Fedora Python 3.12/3.13+ packages |
 | **Arch Linux / Manjaro** | `pacman` |  Fully Tested | Rolling release with latest Python |
-| **openSUSE Tumbleweed/Leap**| `zypper` |  Not Tested | Try and tell |
-| **Void Linux** | `xbps` |  Not Tested | Try and tell |
-| **Android Termux** | `pkg` |  Not Tested | Try and tell |
-| **macOS** | `brew` |  Not Tested | Requires Homebrew |
+| **openSUSE Tumbleweed/Leap**| `zypper` | Not Tested | Try and tell |
+| **Void Linux** | `xbps` | Not Tested | Try and tell |
+| **Android Termux** | `pkg` | Not Tested | Try and tell |
+| **macOS** | `brew` | Not Tested | Requires Homebrew |
 
 ---
 
 ## Installation & Quick Start
+
+> **Note:** Automated installation (`install.sh`) can still be buggy on some environments — **Manual Setup** below is currently recommended.
 
 ### Automated Installer (`install.sh`)
 
@@ -406,7 +407,7 @@ API_ID=12345678 \
 API_HASH="your_api_hash" \
 BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11" \
 BOT_USERNAME="YourBotUsername" \
-OWNER_ID=123456790 \
+OWNER_ID=1234567890 \
 ./install.sh -y
 ```
 
@@ -426,11 +427,11 @@ OWNER_ID=123456790 \
 The installer creates management scripts in the bot root directory:
 
 ```bash
-./start.sh    # Starts the bot in a background tmux session ('bot')
-./status.sh   # Inspects process status, PID, CPU/RAM usage, and recent logs
-./attach.sh   # Opens interactive terminal console (detach using Ctrl+B then D)
-./restart.sh  # Restarts the bot process
-./stop.sh     # Safely terminates the bot process and cleans up
+./start.sh                       # Starts the bot in a background tmux session ('bot')
+./status.sh                      # Inspects process status, PID, CPU/RAM usage, and recent logs
+./attach.sh / python3 attach.py  # Opens interactive terminal console (detach using Ctrl+B then D or /detach)
+./restart.sh                     # Restarts the bot process
+./stop.sh                        # Safely terminates the bot process and cleans up
 ```
 
 ---
@@ -511,8 +512,8 @@ Create `.env` in the bot's root directory:
 # Telegram API Credentials
 # Dapatkan dari https://my.telegram.org/apps
 # ==========================================
-API_ID=37157919
-API_HASH=e6712f0d02d472dbeaa4ec8fae26eacb
+API_ID=12345678
+API_HASH=your_api_hash_here
 
 # ==========================================
 # Telegram Bot Configuration
@@ -534,7 +535,7 @@ OWNER_ID=1234567890
 # Pisahkan dengan koma untuk multi-key pool rotation
 # ==========================================
 GEMINI_KEYS=AIzaSyA...,AIzaSyB...
-MODEL_NAME=gemini-3.1-flash-lite
+MODEL_NAME=gemini-3.5-flash-lite
 
 # ==========================================
 # Cloud Mirror (Gofile.io) - Opsional
@@ -550,50 +551,14 @@ BASE_PATH=
 
 ---
 
-<<<<<<< Updated upstream
-## Running the Bot
+## Notes
 
-### Using Tmux (Recommended)
-Tmux lets the bot run continuously in the background while still allowing you to attach to the interactive CLI:
-
-```bash
-./start.sh     # Starts bot in a background tmux session named 'bot'
-./attach.sh  / python3 attach.py  # Attaches to the interactive console
-./status.sh    # Checks status, PID, memory, and recent logs
-./restart.sh   # Restarts the session
-./stop.sh      # Stops the bot
-```
-
-> **Detach tip**: While inside tmux (`./attach.sh`), press `Ctrl + B` then `D` to detach without stopping the bot.
-
-### Using Systemd (Production Server)
-If you set up the systemd service:
-
-```bash
-sudo systemctl status telegram-bot   # Check service status
-sudo journalctl -u telegram-bot -f   # Follow live logs
-sudo systemctl restart telegram-bot  # Restart bot
-sudo systemctl stop telegram-bot     # Stop bot
-```
+- Having a permission issue? Use `sudo python3 main.py` to run the bot script (or check `dbbot/` ownership).
+- Some features are still WIP.
 
 ---
 
-Have permission issue? Use sudo python3 main.py for run the bot script
-
----
-Notes
----
-
-Some Feature Still WIP
-
----
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).
-=======
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
 Feel free to contribute, open issues, or submit pull requests on GitHub.
->>>>>>> Stashed changes

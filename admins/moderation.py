@@ -18,6 +18,7 @@ import os
 import re
 import html
 import logging
+from functools import lru_cache
 from telethon import events, Button
 
 logger = logging.getLogger("Moderation")
@@ -366,13 +367,51 @@ def parse_filter_triggers(raw: str):
     return [trigger], rest
 
 
+_URL_STRIP_RE = re.compile(r'https?://\S+|www\.\S+', re.IGNORECASE)
+
+
+@lru_cache(maxsize=512)
+def _compile_trigger_pattern(trigger: str) -> re.Pattern:
+    """
+    Compile exact word-boundary regex for a filter trigger.
+    Word characters at the start/end require non-word boundaries so e.g.
+    'ampun' matches 'ampun', 'ampun!', 'aduh ampun bang' — NEVER 'kampung',
+    'mengampuni', 'lampung', etc. Non-word/emoji triggers (e.g. '🤝') still match cleanly.
+    """
+    left = r'(?<!\w)' if trigger and re.match(r'\w', trigger[0]) else ''
+    right = r'(?!\w)' if trigger and re.match(r'\w', trigger[-1]) else ''
+    return re.compile(left + re.escape(trigger) + right, re.IGNORECASE | re.UNICODE)
+
+
 def filter_matches(trigger: str, message_text: str) -> bool:
-    message_text = (message_text or "").lower()
-    if trigger.startswith("exact:"):
-        return message_text.strip() == trigger[len("exact:"):].strip()
-    if trigger.startswith("prefix:"):
-        return message_text.startswith(trigger[len("prefix:"):])
-    return trigger in message_text
+    if not trigger or not message_text:
+        return False
+    trig = trigger.strip().lower()
+    if not trig:
+        return False
+    msg_lower = message_text.lower()
+
+    if trig.startswith("exact:"):
+        target = trig[len("exact:"):].strip()
+        return bool(target) and msg_lower.strip() == target
+
+    if trig.startswith("prefix:"):
+        target = trig[len("prefix:"):].strip()
+        if not target:
+            return False
+        right = r'(?!\w)' if re.match(r'\w', target[-1]) else ''
+        return bool(re.match(r'^\s*' + re.escape(target) + right, msg_lower, re.UNICODE))
+
+    if trig.startswith("contains:"):
+        target = trig[len("contains:"):].strip()
+        return bool(target) and target in msg_lower
+
+    # Avoid false triggers from words embedded inside URLs unless the trigger itself is URL-like
+    haystack = msg_lower
+    if "http" not in trig and "://" not in trig and "." not in trig:
+        haystack = _URL_STRIP_RE.sub(" ", haystack)
+
+    return bool(_compile_trigger_pattern(trig).search(haystack))
 
 
 # ============================================================
@@ -523,7 +562,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
 
     @app.on(events.NewMessage())
     async def filter_autoreply(event):
-        if (not event.is_group and not event.is_private) or not event.raw_text:
+        if event.out or (not event.is_group and not event.is_private) or not event.raw_text:
             return
         if re.match(r"^[/!#]", event.raw_text):
             return
@@ -531,7 +570,8 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         chat_filters = db.get(str(event.chat_id), {})
         if not chat_filters:
             return
-        for trigger, entry in chat_filters.items():
+        # Prioritaskan trigger yang lebih panjang/spesifik terlebih dulu (frasa sebelum kata tunggal)
+        for trigger, entry in sorted(chat_filters.items(), key=lambda kv: len(kv[0]), reverse=True):
             if filter_matches(trigger, event.raw_text):
                 chat = await event.get_chat()
                 sender = await event.get_sender()

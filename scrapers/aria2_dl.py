@@ -1,32 +1,45 @@
 """
 aria2_dl.py
 
-Utility buat download SATU file pake aria2c (multi-koneksi/split) - jauh lebih
-kenceng dibanding aiohttp yang narik satu koneksi doang. Kebanyakan CDN (IG,
-TikTok, dst) throttle bandwidth PER-KONEKSI, jadi mecah satu file ke beberapa
-koneksi paralel biasanya kasih speedup yang lumayan berasa, apalagi buat video
-yang agak gede.
+Fast downloader built on aria2c.
 
-PREREQUISITE: aria2c harus keinstall di server dan ada di PATH:
+What changed vs the old version:
+  * ONE persistent aria2c process (JSON-RPC) is shared by every download, instead of
+    spawning a new aria2c per file. No process start-up / TLS handshake cost per file,
+    HTTP keep-alive is reused, and DNS is cached.
+  * Multiple files are queued inside aria2c (max ARIA2_MAX_CONCURRENT at a time, default 6)
+    instead of every file opening 16 connections at the same time (which makes CDNs throttle
+    or ban you). Just asyncio.gather() any number of aria2_download()/aria2_download_smart()
+    calls, or use aria2_download_many().
+  * Progress comes from aria2's real counters (tellStatus), not from parsing console output.
+  * aria2_download_smart() no longer guesses the new file by diffing the folder, which was
+    wrong whenever two downloads wrote into the same directory at once.
+  * If the daemon cannot start, it falls back to the old one-process-per-file aria2c code,
+    and then to aiohttp 1-connection, so scrapers keep working.
+
+PREREQUISITE: aria2c must be installed and in PATH:
     sudo apt install aria2        # Debian/Ubuntu
     sudo dnf install aria2        # Fedora/RHEL
 
-Kalo aria2c nggak ketemu, fungsi ini OTOMATIS fallback ke aiohttp 1-koneksi
-biasa - jadi scraper tetep jalan, cuma nggak secepat biasanya. Dicek sekali
-terus di-cache (nggak ngecek ulang tiap panggilan).
-
-Dipake sebagai drop-in buat gantiin pola lama di tiap scraper:
-    async with session.get(url, headers=...) as r:
-        f.write(await r.read())
-jadi:
-    await aria2_download(url, dest_path, headers=...)
+Public API (signatures unchanged):
+    await aria2_download(url, dest_path, headers=..., connections=16, timeout=60) -> bool
+    await aria2_download_smart(url, dest_dir, headers=..., progress_callback=...) -> dict
+New:
+    await aria2_download_many([(url, dest_path), ...]) -> List[bool]
+    await aria2_warmup()      # optional: start the daemon at bot start-up
+    await aria2_shutdown()    # optional: stop the daemon on bot shutdown
 """
 import os
 import re
+import json
 import time
+import atexit
+import socket
+import secrets
 import asyncio
 import logging
-from typing import Dict, Optional, Any, Callable
+from collections import deque
+from typing import Dict, Optional, Any, Callable, List, Tuple, Union
 
 logger = logging.getLogger("Aria2DL")
 
@@ -93,23 +106,42 @@ async def _check_aria2_available() -> bool:
     return _ARIA2_AVAILABLE
 
 
+_AIOHTTP_SESSIONS: Dict[int, Any] = {}
+
+
+def _get_aiohttp_session():
+    import aiohttp
+    loop_id = id(asyncio.get_running_loop())
+    sess = _AIOHTTP_SESSIONS.get(loop_id)
+    if sess is None or sess.closed:
+        connector = aiohttp.TCPConnector(
+            limit=64,
+            limit_per_host=32,
+            ttl_dns_cache=300,
+            enable_cleanup_closed=True,
+        )
+        sess = aiohttp.ClientSession(connector=connector)
+        _AIOHTTP_SESSIONS[loop_id] = sess
+    return sess
+
+
 async def _fallback_aiohttp_download(url: str, dest_path: str, headers: Optional[Dict[str, str]]) -> bool:
     import aiohttp
     try:
         os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
         req_headers = _build_headers(headers)
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=req_headers, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True) as resp:
-                if resp.status != 200:
-                    logger.error(f"Fallback aiohttp gagal, HTTP {resp.status}: {url}")
-                    return False
-                with open(dest_path, "wb") as f:
-                    while True:
-                        chunk = await resp.content.read(256 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                return True
+        session = _get_aiohttp_session()
+        async with session.get(url, headers=req_headers, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True) as resp:
+            if resp.status not in (200, 206):
+                logger.error(f"Fallback aiohttp gagal, HTTP {resp.status}: {url}")
+                return False
+            with open(dest_path, "wb") as f:
+                while True:
+                    chunk = await resp.content.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            return True
     except Exception as e:
         logger.error(f"Fallback aiohttp download gagal: {e}")
         return False
@@ -138,7 +170,7 @@ def _parse_aria2_eta(eta_str: Optional[str]) -> Optional[str]:
         return f"{m:02d}:{s:02d}"
 
 
-async def aria2_download(
+async def _legacy_aria2_download(
     url: str,
     dest_path: str,
     headers: Optional[Dict[str, str]] = None,
@@ -299,7 +331,7 @@ async def _fallback_smart_stream_download(
         return {"success": False, "file_path": None, "error": str(e), "looks_like_html": False}
 
 
-async def aria2_download_smart(
+async def _legacy_aria2_download_smart(
     url: str,
     dest_dir: str,
     headers: Optional[Dict[str, str]] = None,
@@ -427,3 +459,440 @@ async def aria2_download_smart(
         pass
 
     return {"success": True, "file_path": file_path, "error": None, "looks_like_html": looks_like_html}
+
+
+
+# =====================================================================
+# --- [ PERSISTENT aria2c DAEMON (JSON-RPC over localhost) ] ---
+# =====================================================================
+
+ARIA2_MAX_CONCURRENT = int(os.environ.get("ARIA2_MAX_CONCURRENT", "16"))
+_DAEMON_RETRY_COOLDOWN = 60.0     # seconds before trying to start a daemon that failed to start
+_STATUS_KEYS = ["status", "totalLength", "completedLength", "downloadSpeed",
+                "errorCode", "errorMessage", "files"]
+
+
+class Aria2RPCError(Exception):
+    pass
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def _read_chunked(reader, timeout: float) -> bytes:
+    out = b""
+    while True:
+        size_line = await asyncio.wait_for(reader.readline(), timeout)
+        size = int(size_line.split(b";")[0].strip() or b"0", 16)
+        if size == 0:
+            await asyncio.wait_for(reader.readline(), timeout)
+            return out
+        out += await asyncio.wait_for(reader.readexactly(size), timeout)
+        await asyncio.wait_for(reader.readline(), timeout)
+
+
+async def _http_json_post(port: int, payload: dict, timeout: float = 15.0) -> dict:
+    """Tiny JSON-RPC-over-HTTP client (stdlib only). One short connection per call: localhost is ~free."""
+    body = json.dumps(payload).encode()
+    head = (
+        "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    ).encode()
+    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), timeout)
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        writer.write(head + body)
+        await writer.drain()
+        raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+        headers: Dict[str, str] = {}
+        for line in raw_head.decode("latin-1").split("\r\n")[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if "content-length" in headers:
+            data = await asyncio.wait_for(reader.readexactly(int(headers["content-length"])), timeout)
+        elif headers.get("transfer-encoding", "").lower() == "chunked":
+            data = await _read_chunked(reader, timeout)
+        else:
+            data = await asyncio.wait_for(reader.read(-1), timeout)
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+    return json.loads(data.decode("utf-8"))
+
+
+async def _raw_rpc(port: int, secret: str, method: str, *params):
+    payload = {"jsonrpc": "2.0", "id": "1", "method": method, "params": [f"token:{secret}", *params]}
+    data = await _http_json_post(port, payload)
+    if "error" in data:
+        raise Aria2RPCError(str(data["error"].get("message", data["error"])))
+    return data.get("result")
+
+
+class _Aria2Daemon:
+    def __init__(self):
+        self.proc: Optional[asyncio.subprocess.Process] = None
+        self.port: Optional[int] = None
+        self.secret: Optional[str] = None
+        self._lock: Optional[asyncio.Lock] = None
+        self._drain_task: Optional[asyncio.Future] = None
+        self._stderr_tail: deque = deque(maxlen=20)
+        self._retry_after = 0.0
+        self._counter = 0
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+    async def _drain(self, stream):
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    return
+                self._stderr_tail.append(line.decode("utf-8", errors="ignore").strip())
+        except Exception:
+            return
+
+    async def _wait_ready(self, proc, port, secret, deadline: float = 6.0) -> bool:
+        end = time.monotonic() + deadline
+        while time.monotonic() < end:
+            if proc.returncode is not None:
+                return False
+            try:
+                await _raw_rpc(port, secret, "aria2.getVersion")
+                return True
+            except Exception:
+                await asyncio.sleep(0.05)
+        return False
+
+    async def _kill(self, proc):
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+            await asyncio.wait_for(proc.wait(), 3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    async def _start(self) -> bool:
+        await self._kill(self.proc)
+        if self._drain_task:
+            self._drain_task.cancel()
+        self.proc = None
+
+        # Tier 1 adds --stop-with-process so aria2c dies with the bot even on SIGKILL.
+        # If this aria2c build rejects an option, tier 2 retries with the conservative set.
+        for with_extras in (True, False):
+            port = _free_port()
+            secret = secrets.token_hex(16)
+            cmd = [
+                "aria2c",
+                "--enable-rpc=true",
+                "--rpc-listen-all=false",
+                f"--rpc-listen-port={port}",
+                f"--rpc-secret={secret}",
+                f"--max-concurrent-downloads={ARIA2_MAX_CONCURRENT}",
+                "--max-connection-per-server=16",
+                "--split=16",
+                "--min-split-size=1M",
+                "--disk-cache=128M",
+                "--file-allocation=none",
+                "--allow-overwrite=true",
+                "--max-download-result=200",
+                "--console-log-level=warn",
+            ]
+            if with_extras:
+                cmd.extend([
+                    f"--stop-with-process={os.getpid()}",
+                    "--enable-http-keep-alive=true",
+                    "--enable-http-pipelining=true",
+                    "--http-accept-gzip=false",
+                ])
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                )
+            except FileNotFoundError:
+                return False
+            self._stderr_tail.clear()
+            drain = asyncio.ensure_future(self._drain(proc.stderr))
+            if await self._wait_ready(proc, port, secret):
+                self.proc, self.port, self.secret, self._drain_task = proc, port, secret, drain
+                logger.info(f"[aria2] daemon started (pid={proc.pid}, port={port}, "
+                            f"max concurrent downloads={ARIA2_MAX_CONCURRENT})")
+                return True
+            tail = " | ".join(self._stderr_tail)
+            drain.cancel()
+            await self._kill(proc)
+            logger.warning(f"[aria2] daemon failed to start (extras={with_extras}): {tail}")
+        return False
+
+    async def ensure(self) -> bool:
+        if self.alive():
+            return True
+        if time.monotonic() < self._retry_after:
+            return False
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if self.alive():
+                return True
+            if time.monotonic() < self._retry_after:
+                return False
+            ok = await self._start()
+            if not ok:
+                self._retry_after = time.monotonic() + _DAEMON_RETRY_COOLDOWN
+            return ok
+
+    async def rpc(self, method: str, *params):
+        return await _raw_rpc(self.port, self.secret, method, *params)
+
+    async def shutdown(self):
+        if self.alive():
+            try:
+                await asyncio.wait_for(self.rpc("aria2.shutdown"), 3)
+            except Exception:
+                pass
+            await self._kill(self.proc)
+        if self._drain_task:
+            self._drain_task.cancel()
+        self.proc = None
+
+    def kill_sync(self):
+        try:
+            if self.proc is not None and self.proc.returncode is None:
+                self.proc.terminate()
+        except Exception:
+            pass
+
+
+_daemon = _Aria2Daemon()
+atexit.register(_daemon.kill_sync)
+
+
+async def aria2_warmup() -> bool:
+    """Optional: call at bot start-up so the first download doesn't pay the daemon start-up time."""
+    return bool(await _check_aria2_available() and await _daemon.ensure())
+
+
+async def aria2_shutdown():
+    """Optional: call on bot shutdown."""
+    await _daemon.shutdown()
+
+
+# =====================================================================
+# --- [ DOWNLOAD HELPERS ] ---
+# =====================================================================
+
+def _fmt_size(n: float) -> str:
+    f = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if f < 1024.0 or unit == "GB":
+            return f"{f:.1f}{unit}"
+        f /= 1024.0
+    return f"{f:.1f}B"
+
+
+def _looks_like_html_file(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1024)
+        text_head = head.decode("utf-8", errors="ignore").strip().lower()
+        if text_head.startswith("<!doctype") or text_head.startswith("<html") or "<html" in text_head[:300]:
+            return True
+        if os.path.getsize(path) < 20_000 and "<" in text_head and ("<script" in text_head or "<body" in text_head):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _build_options(dest_dir: str, out_name: Optional[str], headers: Optional[Dict[str, str]],
+                   connections: int, timeout: int, unique_name: bool) -> Dict[str, Any]:
+    conns = max(1, int(connections))
+    opts: Dict[str, Any] = {
+        "dir": os.path.abspath(dest_dir),
+        "split": str(conns),
+        "max-connection-per-server": str(min(conns, 16)),
+        "min-split-size": "1M",
+        "max-tries": "3",
+        "retry-wait": "2",
+        "connect-timeout": str(min(timeout, 30)),
+        "timeout": str(timeout),
+        # explicit destination: overwrite it. unknown name: never clobber a file another download is writing.
+        "allow-overwrite": "false" if unique_name else "true",
+        "auto-file-renaming": "true" if unique_name else "false",
+        "header": [f"{k}: {v}" for k, v in _build_headers(headers).items()],
+    }
+    if out_name:
+        opts["out"] = out_name
+    return opts
+
+
+async def _emit_progress(cb, pct, speed, eta, current, total):
+    try:
+        try:
+            res = cb(percent=pct, speed=speed, eta=eta, current=current, total=total)
+        except TypeError:
+            res = cb(pct)
+        if asyncio.iscoroutine(res):
+            await res
+    except Exception:
+        pass
+
+
+async def _rpc_download(url: str, options: Dict[str, Any],
+                        progress_callback: Optional[Callable[..., Any]] = None) -> Tuple[bool, Optional[str], Optional[str]]:
+    """Queue `url` on the daemon and wait for it. Returns (ok, file_path, error_message)."""
+    d = _daemon
+    gid = await d.rpc("aria2.addUri", [url], options)
+    started = time.monotonic()
+    last_emit = 0.0
+    try:
+        while True:
+            st = await d.rpc("aria2.tellStatus", gid, _STATUS_KEYS)
+            status = st.get("status")
+            if status == "complete":
+                path = next((f.get("path") for f in st.get("files", []) if f.get("path")), None)
+                return True, path, None
+            if status in ("error", "removed"):
+                return False, None, st.get("errorMessage") or status
+
+            if progress_callback and status == "active":
+                now = time.monotonic()
+                if now - last_emit > 2.0:
+                    last_emit = now
+                    total = int(st.get("totalLength") or 0)
+                    done = int(st.get("completedLength") or 0)
+                    speed = int(st.get("downloadSpeed") or 0)
+                    pct = (done / total * 100.0) if total > 0 else 0.0
+                    eta = _format_eta_sec((total - done) / speed) if (speed > 0 and total > done) else "--:--"
+                    await _emit_progress(progress_callback, pct, f"{_fmt_size(speed)}/s", eta,
+                                         _fmt_size(done), _fmt_size(total) if total else "N/A")
+
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(
+                0.02 if elapsed < 1.0 else (0.05 if elapsed < 3.0 else (0.15 if elapsed < 10.0 else 0.3))
+            )
+    except asyncio.CancelledError:
+        try:
+            await asyncio.shield(d.rpc("aria2.remove", gid))   # stop the transfer if the caller cancels
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            await asyncio.shield(d.rpc("aria2.removeDownloadResult", gid))   # free aria2's result memory
+        except Exception:
+            pass
+
+
+# =====================================================================
+# --- [ PUBLIC API ] ---
+# =====================================================================
+
+async def aria2_download(
+    url: str,
+    dest_path: str,
+    headers: Optional[Dict[str, str]] = None,
+    connections: int = 16,
+    timeout: int = 60,
+) -> bool:
+    if not await _check_aria2_available():
+        return await _fallback_aiohttp_download(url, dest_path, headers)
+
+    out_dir = os.path.dirname(dest_path) or "."
+    out_name = os.path.basename(dest_path)
+    os.makedirs(out_dir, exist_ok=True)
+
+    if await _daemon.ensure():
+        try:
+            opts = _build_options(out_dir, out_name, headers, connections, timeout, unique_name=False)
+            ok, _path, err = await _rpc_download(url, opts)
+            if ok and os.path.exists(dest_path) and os.path.getsize(dest_path) >= 1:
+                logger.info(f"[aria2] Downloaded: {dest_path}")
+                return True
+            logger.warning(f"aria2 failed for {url}: {err}. Trying aiohttp fallback...")
+            return await _fallback_aiohttp_download(url, dest_path, headers)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"aria2 daemon error ({e!r}); using one-shot aria2c process instead.")
+
+    return await _legacy_aria2_download(url, dest_path, headers, connections, timeout)
+
+
+async def aria2_download_smart(
+    url: str,
+    dest_dir: str,
+    headers: Optional[Dict[str, str]] = None,
+    connections: int = 16,
+    timeout: int = 300,
+    progress_callback: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    if not await _check_aria2_available():
+        logger.info("[aria2_download_smart] aria2c not found, using chunked streaming fallback.")
+        return await _fallback_smart_stream_download(url, dest_dir, headers=headers, timeout=timeout,
+                                                     progress_callback=progress_callback)
+
+    os.makedirs(dest_dir, exist_ok=True)
+
+    if await _daemon.ensure():
+        try:
+            opts = _build_options(dest_dir, None, headers, connections, timeout, unique_name=True)
+            ok, path, err = await _rpc_download(url, opts, progress_callback)
+            if ok and path and os.path.exists(path):
+                file_path = os.path.join(dest_dir, os.path.basename(path))
+                return {"success": True, "file_path": file_path, "error": None,
+                        "looks_like_html": _looks_like_html_file(file_path)}
+            logger.warning(f"aria2 failed for {url}: {err}. Trying streaming fallback...")
+            fallback_res = await _fallback_smart_stream_download(
+                url, dest_dir, headers=headers, timeout=timeout, progress_callback=progress_callback)
+            if fallback_res["success"]:
+                return fallback_res
+            return {"success": False, "file_path": None,
+                    "error": err or fallback_res.get("error") or "aria2 download failed",
+                    "looks_like_html": False}
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"aria2 daemon error ({e!r}); using one-shot aria2c process instead.")
+
+    return await _legacy_aria2_download_smart(url, dest_dir, headers, connections, timeout, progress_callback)
+
+
+async def aria2_download_many(
+    items: List[Union[Tuple[str, str], Dict[str, Any]]],
+    headers: Optional[Dict[str, str]] = None,
+    connections: int = 16,
+    timeout: int = 60,
+) -> List[bool]:
+    """
+    Download many files at once. Each item is (url, dest_path) or
+    {"url": ..., "dest_path": ..., "headers": {...}}. Returns one bool per item, same order.
+    aria2c runs ARIA2_MAX_CONCURRENT at a time and queues the rest.
+    """
+    jobs = []
+    for it in items:
+        if isinstance(it, dict):
+            jobs.append(aria2_download(it["url"], it["dest_path"], headers=it.get("headers", headers),
+                                       connections=connections, timeout=timeout))
+        else:
+            jobs.append(aria2_download(it[0], it[1], headers=headers, connections=connections, timeout=timeout))
+    results = await asyncio.gather(*jobs, return_exceptions=True)
+    return [r is True for r in results]
