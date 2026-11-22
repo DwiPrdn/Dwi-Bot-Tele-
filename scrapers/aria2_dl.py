@@ -125,22 +125,56 @@ def _get_aiohttp_session():
     return sess
 
 
-async def _fallback_aiohttp_download(url: str, dest_path: str, headers: Optional[Dict[str, str]]) -> bool:
+async def _fallback_aiohttp_download(
+    url: str,
+    dest_path: str,
+    headers: Optional[Dict[str, str]],
+    progress_callback: Optional[Callable[..., Any]] = None,
+    emit_interval: float = 2.0,
+) -> bool:
     import aiohttp
     try:
         os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
         req_headers = _build_headers(headers)
         session = _get_aiohttp_session()
-        async with session.get(url, headers=req_headers, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True) as resp:
+        async with session.get(url, headers=req_headers, timeout=aiohttp.ClientTimeout(total=180), allow_redirects=True) as resp:
             if resp.status not in (200, 206):
                 logger.error(f"Fallback aiohttp gagal, HTTP {resp.status}: {url}")
                 return False
+            cl = resp.headers.get("Content-Length")
+            total = int(cl) if (cl and cl.isdigit()) else 0
+            done = 0
+            started = time.monotonic()
+            last_emit = 0.0
             with open(dest_path, "wb") as f:
                 while True:
                     chunk = await resp.content.read(1024 * 1024)
                     if not chunk:
                         break
                     f.write(chunk)
+                    done += len(chunk)
+                    if progress_callback:
+                        now = time.monotonic()
+                        if now - last_emit >= emit_interval:
+                            last_emit = now
+                            elapsed = max(now - started, 0.001)
+                            speed = int(done / elapsed)
+                            pct = (done / total * 100.0) if total > 0 else 0.0
+                            eta = _format_eta_sec((total - done) / speed) if (speed > 0 and total > done) else "--:--"
+                            await _emit_progress(
+                                progress_callback, pct, f"{_fmt_size(speed)}/s", eta,
+                                _fmt_size(done), _fmt_size(total) if total else "N/A",
+                                done_bytes=done, total_bytes=total, speed_bps=speed,
+                            )
+            if progress_callback and done > 0:
+                elapsed = max(time.monotonic() - started, 0.001)
+                speed = int(done / elapsed)
+                final_total = total if total > 0 else done
+                await _emit_progress(
+                    progress_callback, 100.0, f"{_fmt_size(speed)}/s", "00:00",
+                    _fmt_size(done), _fmt_size(final_total),
+                    done_bytes=done, total_bytes=final_total, speed_bps=speed,
+                )
             return True
     except Exception as e:
         logger.error(f"Fallback aiohttp download gagal: {e}")
@@ -619,7 +653,7 @@ class _Aria2Daemon:
                 cmd.extend([
                     f"--stop-with-process={os.getpid()}",
                     "--enable-http-keep-alive=true",
-                    "--enable-http-pipelining=true",
+                    "--enable-http-pipelining=false",
                     "--http-accept-gzip=false",
                 ])
             try:
@@ -744,20 +778,46 @@ def _build_options(dest_dir: str, out_name: Optional[str], headers: Optional[Dic
     return opts
 
 
-async def _emit_progress(cb, pct, speed, eta, current, total):
+async def _emit_progress(
+    cb,
+    pct,
+    speed,
+    eta,
+    current,
+    total,
+    done_bytes: int = 0,
+    total_bytes: int = 0,
+    speed_bps: int = 0,
+):
     try:
         try:
-            res = cb(percent=pct, speed=speed, eta=eta, current=current, total=total)
+            res = cb(
+                percent=pct,
+                speed=speed,
+                eta=eta,
+                current=current,
+                total=total,
+                done_bytes=done_bytes,
+                total_bytes=total_bytes,
+                speed_bps=speed_bps,
+            )
         except TypeError:
-            res = cb(pct)
+            try:
+                res = cb(percent=pct, speed=speed, eta=eta, current=current, total=total)
+            except TypeError:
+                res = cb(pct)
         if asyncio.iscoroutine(res):
             await res
     except Exception:
         pass
 
 
-async def _rpc_download(url: str, options: Dict[str, Any],
-                        progress_callback: Optional[Callable[..., Any]] = None) -> Tuple[bool, Optional[str], Optional[str]]:
+async def _rpc_download(
+    url: str,
+    options: Dict[str, Any],
+    progress_callback: Optional[Callable[..., Any]] = None,
+    emit_interval: float = 2.0,
+) -> Tuple[bool, Optional[str], Optional[str]]:
     """Queue `url` on the daemon and wait for it. Returns (ok, file_path, error_message)."""
     d = _daemon
     gid = await d.rpc("aria2.addUri", [url], options)
@@ -769,21 +829,34 @@ async def _rpc_download(url: str, options: Dict[str, Any],
             status = st.get("status")
             if status == "complete":
                 path = next((f.get("path") for f in st.get("files", []) if f.get("path")), None)
+                if progress_callback:
+                    total = int(st.get("totalLength") or st.get("completedLength") or 0)
+                    done = int(st.get("completedLength") or total)
+                    elapsed = max(time.monotonic() - started, 0.001)
+                    speed = int(st.get("downloadSpeed") or 0) or int(done / elapsed)
+                    await _emit_progress(
+                        progress_callback, 100.0, f"{_fmt_size(speed)}/s", "00:00",
+                        _fmt_size(done), _fmt_size(total) if total else "N/A",
+                        done_bytes=done, total_bytes=total, speed_bps=speed,
+                    )
                 return True, path, None
             if status in ("error", "removed"):
                 return False, None, st.get("errorMessage") or status
 
             if progress_callback and status == "active":
                 now = time.monotonic()
-                if now - last_emit > 2.0:
+                if now - last_emit >= emit_interval:
                     last_emit = now
                     total = int(st.get("totalLength") or 0)
                     done = int(st.get("completedLength") or 0)
                     speed = int(st.get("downloadSpeed") or 0)
                     pct = (done / total * 100.0) if total > 0 else 0.0
                     eta = _format_eta_sec((total - done) / speed) if (speed > 0 and total > done) else "--:--"
-                    await _emit_progress(progress_callback, pct, f"{_fmt_size(speed)}/s", eta,
-                                         _fmt_size(done), _fmt_size(total) if total else "N/A")
+                    await _emit_progress(
+                        progress_callback, pct, f"{_fmt_size(speed)}/s", eta,
+                        _fmt_size(done), _fmt_size(total) if total else "N/A",
+                        done_bytes=done, total_bytes=total, speed_bps=speed,
+                    )
 
             elapsed = time.monotonic() - started
             await asyncio.sleep(
@@ -812,9 +885,13 @@ async def aria2_download(
     headers: Optional[Dict[str, str]] = None,
     connections: int = 16,
     timeout: int = 60,
+    progress_callback: Optional[Callable[..., Any]] = None,
+    emit_interval: float = 2.0,
 ) -> bool:
     if not await _check_aria2_available():
-        return await _fallback_aiohttp_download(url, dest_path, headers)
+        return await _fallback_aiohttp_download(
+            url, dest_path, headers, progress_callback=progress_callback, emit_interval=emit_interval
+        )
 
     out_dir = os.path.dirname(dest_path) or "."
     out_name = os.path.basename(dest_path)
@@ -823,12 +900,16 @@ async def aria2_download(
     if await _daemon.ensure():
         try:
             opts = _build_options(out_dir, out_name, headers, connections, timeout, unique_name=False)
-            ok, _path, err = await _rpc_download(url, opts)
+            ok, _path, err = await _rpc_download(
+                url, opts, progress_callback=progress_callback, emit_interval=emit_interval
+            )
             if ok and os.path.exists(dest_path) and os.path.getsize(dest_path) >= 1:
                 logger.info(f"[aria2] Downloaded: {dest_path}")
                 return True
             logger.warning(f"aria2 failed for {url}: {err}. Trying aiohttp fallback...")
-            return await _fallback_aiohttp_download(url, dest_path, headers)
+            return await _fallback_aiohttp_download(
+                url, dest_path, headers, progress_callback=progress_callback, emit_interval=emit_interval
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -856,6 +937,14 @@ async def aria2_download_smart(
         try:
             opts = _build_options(dest_dir, None, headers, connections, timeout, unique_name=True)
             ok, path, err = await _rpc_download(url, opts, progress_callback)
+            # If a host rejects 16 simultaneous connections (429/503/rate-limit/reset),
+            # step down to 4 connections via aria2 before falling all the way back to 1-conn aiohttp.
+            if not ok and connections > 4 and err and any(
+                k in str(err).lower() for k in ("429", "503", "403", "reset", "closed", "timeout", "aborted")
+            ):
+                logger.warning(f"aria2 (16 conns) ditolak/error untuk {url}: {err}. Retry aria2 dengan 4 koneksi...")
+                opts_step = _build_options(dest_dir, None, headers, 4, timeout, unique_name=True)
+                ok, path, err = await _rpc_download(url, opts_step, progress_callback)
             if ok and path and os.path.exists(path):
                 file_path = os.path.join(dest_dir, os.path.basename(path))
                 return {"success": True, "file_path": file_path, "error": None,

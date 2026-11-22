@@ -86,7 +86,7 @@ from scrapers.soundcloud import SoundCloudScraper
 from scrapers.spotify import SpotifyScraper
 from scrapers.pixiv import PixivScraper
 from mirror.gofile_upload import upload_to_gofile
-from scrapers.aria2_dl import aria2_download_smart, aria2_warmup
+from scrapers.aria2_dl import aria2_download_smart, aria2_warmup, aria2_shutdown
 from mirror.link_resolvers import resolve_direct_url, is_mega_url
 from mirror.mega_dl import download_mega
 from logging.handlers import RotatingFileHandler
@@ -250,7 +250,7 @@ def save_db(p, d):
 
 def get_user_res(uid):
     settings = load_db(DB_SETTINGS)
-    return settings.get(str(uid), "720")
+    return str(settings.get(str(uid), "1080"))
 
 def get_saved_chats():
     if not os.path.exists(DB_FILE): return []
@@ -1936,7 +1936,11 @@ async def cmd_update(event):
     except Exception as e:
         logger.error(f"Error saving restart state: {e}")
 
-    await asyncio.sleep(1)
+    try:
+        await aria2_shutdown()
+    except Exception:
+        pass
+    await asyncio.sleep(0.5)
 
     script_path = os.path.abspath(__file__)
     os.chdir(os.path.dirname(script_path))
@@ -2170,7 +2174,7 @@ async def cmd_perm(event):
             )
 
     cid_str = str(target_chat_id)
-    group_cfg = perms.get(cid_str, {"enabled": False, "features": {}})
+    group_cfg = perms.get(cid_str, {"enabled": False, "features": {f: False for f in ALL_FEATURES}})
 
     # Ambil nama grup
     chat_name = known_chats.get(cid_str, {}).get("name")
@@ -2208,7 +2212,8 @@ async def cmd_perm(event):
         feature_lines = []
         for ft in ALL_FEATURES:
             icon = FEATURE_ICONS.get(ft, "🔹")
-            st_text = "✅ ON" if fts.get(ft, True) else "❌ OFF"
+            ft_on = bool(is_active and fts.get(ft, True))
+            st_text = "✅ ON" if ft_on else "❌ OFF"
             feature_lines.append(f"• {icon} **{ft.capitalize()}:** {st_text}")
         status_fts_str = "\n".join(feature_lines)
 
@@ -2230,14 +2235,16 @@ async def cmd_perm(event):
         return await event.reply(status_text, parse_mode='md')
 
     if cid_str not in perms:
-        perms[cid_str] = {"enabled": True, "features": {}}
+        perms[cid_str] = {"enabled": False, "features": {f: False for f in ALL_FEATURES}}
 
     # 5. Aksi: all
     if action == "all":
         new_state = parsed["state"]
         perms[cid_str]["enabled"] = new_state
         if new_state:
-            perms[cid_str]["features"] = {}
+            perms[cid_str]["features"] = {f: True for f in ALL_FEATURES}
+        else:
+            perms[cid_str]["features"] = {f: False for f in ALL_FEATURES}
         save_group_perms(perms)
 
         status_icon = "🟢 **AKTIF (ON)**" if new_state else "🔴 **NONAKTIF (OFF)**"
@@ -2290,9 +2297,15 @@ async def cmd_perm(event):
     # 7. Aksi: multi (Fitur Jamak / Berantai)
     if action == "multi":
         feat_map = parsed["feat_map"]
-        perms[cid_str]["enabled"] = True
-        if "features" not in perms[cid_str]:
+        was_enabled = bool(perms[cid_str].get("enabled", False))
+        if not was_enabled:
+            # Jika grup sebelumnya terkunci/baru, pastikan fitur yang TIDAK disebut tetap OFF
+            perms[cid_str]["features"] = {f: False for f in ALL_FEATURES}
+        elif "features" not in perms[cid_str] or not isinstance(perms[cid_str]["features"], dict):
             perms[cid_str]["features"] = {}
+
+        if any(st for st in feat_map.values()):
+            perms[cid_str]["enabled"] = True
 
         for ft, st in feat_map.items():
             perms[cid_str]["features"][ft] = st
@@ -2351,13 +2364,13 @@ async def on_bot_group_join_event(event):
         known_chats[str(chat_id)] = {"name": chat_title, "kind": "Group"}
         save_db(DB_KNOWN_CHATS, known_chats)
 
-        # Inisialisasi perizinan default: False (Harus izin Owner)
+        # Inisialisasi perizinan default: False (Semua fitur terkunci sampai disetujui Owner)
         perms = load_group_perms()
         cid_str = str(chat_id)
         if cid_str not in perms:
             perms[cid_str] = {
                 "enabled": False,
-                "features": {},
+                "features": {f: False for f in ALL_FEATURES},
                 "added_at": datetime.now().isoformat()
             }
             save_group_perms(perms)
@@ -2425,11 +2438,40 @@ async def cmd_set_style(event):
 
 @app.on(events.NewMessage(pattern=r"^[/!]vidset"))
 async def cmd_resolusi(event):
+    cur = get_user_res(event.sender_id)
+    cur_label = "Best (Max)" if cur == "best" else f"{cur}p"
     kb = [
         [Button.inline("360p (Hemat)", b"setres_360"), Button.inline("480p", b"setres_480")],
-        [Button.inline("720p (HD)", b"setres_720"), Button.inline("1080p (Full HD)", b"setres_1080")]
+        [Button.inline("720p (HD)", b"setres_720"), Button.inline("1080p (Full HD)", b"setres_1080")],
+        [Button.inline("1440p (2K)", b"setres_1440"), Button.inline("2160p (4K)", b"setres_2160")],
+        [Button.inline("🔥 Best / Max", b"setres_best")],
     ]
-    await event.reply("⚙️ <b>Pilih Resolusi Unduhan Video:</b>\nPengaturan ini tersimpan untuk akun kamu.", buttons=kb, parse_mode='html')
+    await event.reply(
+        f"⚙️ <b>Pilih Resolusi Unduhan Video YouTube:</b>\n"
+        f"📌 Resolusi saat ini: <code>{cur_label}</code>\n\n"
+        f"💡 Kamu juga bisa ketik resolusi langsung bareng link, misal: <code>4k https://youtu.be/...</code> atau <code>720p https://youtu.be/...</code>",
+        buttons=kb,
+        parse_mode='html',
+    )
+
+
+@app.on(events.CallbackQuery(pattern=rb"^setres_([a-z0-9]+)$"))
+async def cb_set_resolution(event):
+    res = event.pattern_match.group(1).decode("utf-8").lower()
+    if res not in ("144", "240", "360", "480", "720", "1080", "1440", "2160", "best"):
+        return await event.answer("❌ Resolusi tidak valid.", alert=True)
+    settings = load_db(DB_SETTINGS)
+    settings[str(event.sender_id)] = res
+    save_db(DB_SETTINGS, settings)
+    label = "🔥 Best / Max" if res == "best" else f"{res}p"
+    await event.answer(f"✅ Resolusi diset ke {label}!", alert=False)
+    try:
+        await event.edit(
+            f"✅ <b>Resolusi Unduhan Disimpan!</b>\n📌 Resolusi default kamu sekarang: <code>{label}</code>",
+            parse_mode='html',
+        )
+    except Exception:
+        pass
 
 @app.on(events.NewMessage(pattern=r"^[/!]draw\s*(.*)"))
 async def cmd_draw(event):
@@ -3472,7 +3514,12 @@ _EXPLICIT_DL_COMMANDS = {
 
 @app.on(events.NewMessage())
 async def universal_downloader_handler(event):
-    if not event.text: return
+    if not event.text or "http" not in event.text.lower():
+        return
+    raw_urls = re.findall(r'(https?://[^\s]+)', event.text)
+    if not raw_urls:
+        return
+
     me = await app.get_me()
     reply = await event.get_reply_message()
     if reply and reply.sender_id == me.id: return
@@ -3510,31 +3557,6 @@ async def universal_downloader_handler(event):
     if uid in bl_users:
         return
 
-    # Cek izin grup untuk downloader
-    if event.is_group:
-        special_users = load_db(DB_SPECIAL, default_type=list)
-        is_owner = (uid == OWNER_ID)
-        is_special = (uid in special_users)
-        if not (is_owner or is_special):
-            allowed, reason = check_group_permission(event.chat_id, "downloader")
-            if not allowed:
-                try:
-                    await event.reply(
-                        "⚠️ **FITUR DINONAKTIFKAN**\n"
-                        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                        "Fitur **DOWNLOADER** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
-                        "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
-                        f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
-                        parse_mode='md'
-                    )
-                except Exception:
-                    pass
-                return
-
-    raw_urls = re.findall(r'(https?://[^\s]+)', event.text)
-    if not raw_urls:
-        return
-
     # 4. Cek kata sebelum URL pertama (misal: "@Plendes_bot yt https://...", "tolong play https://...")
     first_url_pos = event.text.find(raw_urls[0])
     text_before_url = event.text[:first_url_pos].strip().split()
@@ -3563,6 +3585,31 @@ async def universal_downloader_handler(event):
     valid_urls = [u for u in valid_urls if not (u in seen or seen.add(u))]
     if not valid_urls:
         return
+
+    # Cek izin grup untuk downloader (HANYA setelah dipastikan ada link media yang didukung!)
+    if event.is_group:
+        special_users = load_db(DB_SPECIAL, default_type=list)
+        is_owner = (uid == OWNER_ID)
+        is_special = (uid in special_users)
+        if not (is_owner or is_special):
+            allowed, reason = check_group_permission(event.chat_id, "downloader")
+            if not allowed:
+                # Hanya beri tahu jika user secara eksplisit memanggil perintah download / mention bot;
+                # jika sekadar share link biasa saat fitur nonaktif, abaikan secara diam-diam agar tidak spam.
+                bot_mention = f"@{bot_username}"
+                if is_explicit_dl or (bot_mention in raw_text.lower()):
+                    try:
+                        await event.reply(
+                            "⚠️ **FITUR DINONAKTIFKAN**\n"
+                            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                            "Fitur **DOWNLOADER** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
+                            "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
+                            f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                            parse_mode='md'
+                        )
+                    except Exception:
+                        pass
+                return
 
     # Filter obrolan santai di Grup:
     # Jika di grup/supergroup dan pesan panjang (> 15 kata) tanpa mention bot atau kata kunci download,
@@ -4022,11 +4069,17 @@ async def universal_downloader_handler(event):
 
                 continue
 
-            if any(d in url.lower() for d in ["youtube.com", "youtu.be"]) and YouTubeScraper.is_community_url(url):
-                if url in cache_db:
+            if any(d in url.lower() for d in ["youtube.com", "youtu.be"]):
+                is_comm = YouTubeScraper.is_community_url(url)
+                # Cek override resolusi inline di pesan (misal "4k https://youtu.be/...", "1440p ...", "720p ...")
+                inline_res_m = re.search(r'\b(2160p?|4k|1440p?|2k|1080p?|720p?|480p?|360p?|240p?|144p?)\b', raw_text, re.I)
+                target_res = inline_res_m.group(1).lower() if inline_res_m else user_res
+                cache_key = url if is_comm else f"{url}#res={target_res}"
+
+                if cache_key in cache_db:
                     try:
                         await status_msg.edit(f"⚡ `[Link {idx}/{len(valid_urls)}] Caching...`", parse_mode='md')
-                        cached_data = cache_db[url]
+                        cached_data = cache_db[cache_key]
                         stored_chat_id = cached_data["chat_id"]
                         stored_msg_ids = cached_data["msg_ids"]
                         if isinstance(stored_msg_ids, int):
@@ -4056,20 +4109,71 @@ async def universal_downloader_handler(event):
                                     )
                                     continue
                     except Exception as cache_err:
-                        logger.error(f"Cache miss/error (YouTube Community): {cache_err}", exc_info=True)
-                        pass
+                        logger.error(f"Cache miss/error (YouTube): {cache_err}", exc_info=True)
 
-                await status_msg.edit(f"📥 `[Link {idx}/{len(valid_urls)}] Fetching YouTube Community Post...`", parse_mode='md')
-                result = await youtube_downloader.download_post(url)
+                res_tag = "Community Post" if is_comm else (target_res.upper() if target_res in ("4k", "2k", "best") else f"{target_res.rstrip('p')}p")
+                if is_comm:
+                    await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping YouTube Community...`", parse_mode='md')
+                    result = await youtube_downloader.download_post(url, resolution=target_res)
+                else:
+                    await status_msg.edit(
+                        format_progress_status(
+                            action=f"📥 Downloading YouTube ({res_tag}) [{idx}/{len(valid_urls)}]...",
+                            speed="-- MB/s",
+                            eta="--:--",
+                            percent=0.0,
+                        )
+                    )
+                    yt_last_edit = [0.0]
+                    yt_last_stage = [""]
+                    yt_edit_lock = asyncio.Lock()
+
+                    def on_yt_progress(percent=0.0, speed="-- MB/s", eta="--:--", stage="downloading", resolution=None, **_kw):
+                        now_p = time.time()
+                        stage_changed = (stage != yt_last_stage[0])
+                        is_done = float(percent) >= 100.0
+                        if not stage_changed and not is_done and (now_p - yt_last_edit[0] < 1.5):
+                            return
+                        yt_last_edit[0] = now_p
+                        yt_last_stage[0] = stage
+                        lbl = resolution or res_tag
+                        act = (
+                            f"🎬 Merging YouTube ({lbl}) [{idx}/{len(valid_urls)}]..."
+                            if stage == "merging"
+                            else f"📥 Downloading YouTube ({lbl}) [{idx}/{len(valid_urls)}]..."
+                        )
+                        prog_txt = format_progress_status(
+                            action=act,
+                            speed=str(speed or "-- MB/s"),
+                            eta=str(eta or "--:--"),
+                            percent=float(percent),
+                        )
+
+                        async def _do_yt_edit(force: bool = stage_changed or is_done):
+                            if not force and yt_edit_lock.locked():
+                                return
+                            async with yt_edit_lock:
+                                try:
+                                    await status_msg.edit(prog_txt)
+                                except Exception:
+                                    pass
+
+                        asyncio.ensure_future(_do_yt_edit())
+
+                    result = await youtube_downloader.download_post(
+                        url, resolution=target_res, progress_callback=on_yt_progress
+                    )
 
                 if not result.get("success"):
-                    await status_msg.edit(f"❌ **Gagal mengambil postingan YouTube:**\n`{result.get('error')}`", parse_mode='md')
+                    await status_msg.edit(f"❌ **Gagal mengambil konten YouTube:**\n`{result.get('error')}`", parse_mode='md')
                     continue
 
                 post_data = result["data"]
                 author_esc = html.escape(post_data.get('username') or 'YouTube Creator')
                 caption_esc = html.escape(post_data.get('caption', '')[:800])
-                caption_final = f"✨ <b>{author_esc}</b> (YouTube Community)\n\n<blockquote expandable>{caption_esc}</blockquote>\n\n❤️ {post_data.get('like_count', 0)} Likes | 💬 {post_data.get('reply_count', 0)} Comments\nDownloaded By @Plendes_bot"
+                actual_res = post_data.get('resolution')
+                header_suffix = " (YouTube Community)" if is_comm else (f" ({actual_res})" if actual_res else "")
+                caption_final = f"✨ <b>{author_esc}</b>{header_suffix}\n\n<blockquote expandable>{caption_esc}</blockquote>\n\n❤️ {post_data.get('like_count', 0)} Likes | 💬 {post_data.get('reply_count', 0)} Comments\nDownloaded By @Plendes_bot"
 
                 yt_files = post_data.get("downloaded_files") or []
                 if not yt_files:
@@ -4078,6 +4182,8 @@ async def universal_downloader_handler(event):
 
                 try:
                     upload_start = time.time()
+                    if hasattr(progress_upload, "last_updates"):
+                        progress_upload.last_updates.pop(getattr(status_msg, 'id', 0), None)
                     sent_msgs_all = await fast_telethon.fast_send_media_group(
                         app,
                         event.chat_id,
@@ -4097,14 +4203,14 @@ async def universal_downloader_handler(event):
 
                     if sent_msgs_all:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
-                        cache_db[url] = {
+                        cache_db[cache_key] = {
                             "chat_id": event.chat_id,
                             "msg_ids": [m.id for m in sent_msgs_all]
                         }
                         save_db(DB_CACHE_DOWNLOAD, cache_db)
 
                 except Exception as e:
-                    logger.error(f"Gagal ngirim media YouTube Community: {e}", exc_info=True)
+                    logger.error(f"Gagal ngirim media YouTube: {e}", exc_info=True)
                     await event.reply(f"❌ Error saat ngirim media YouTube: {str(e)[:50]}")
 
                 continue
@@ -7029,6 +7135,10 @@ async def _terminal_process_command(line):
         os._exit(0)
     elif line in ("/restart", "/reboot"):
         print_tree_item("\033[36m🔄\033[0m", "Restart", "Bot CLI", "Memulai ulang bot secara in-place...")
+        try:
+            await aria2_shutdown()
+        except Exception:
+            pass
         script_path = os.path.abspath(__file__)
         os.chdir(os.path.dirname(script_path))
         os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
@@ -7387,7 +7497,20 @@ async def cmd_mirror(event):
 
             local_path = dl_result["file_path"]
         else:
-            local_path = await reply.download_media(file=local_dir)
+            tg_dl_start = time.monotonic()
+
+            def _tg_dl_cb(current, total):
+                elapsed = max(time.monotonic() - tg_dl_start, 0.001)
+                spd = current / elapsed
+                pct = (current / total * 100.0) if total > 0 else 0.0
+                eta = (total - current) / spd if (spd > 0 and total > current) else 0.0
+                asyncio.ensure_future(
+                    on_download_progress(percent=pct, speed=spd, eta=eta)
+                )
+
+            local_path = await fast_telethon.fast_download(
+                app, reply, local_dir, progress_callback=_tg_dl_cb, workers=16
+            )
             if not local_path:
                 await status.edit("❌ Gagal ngedownload file dari Telegram.")
                 return
@@ -8383,7 +8506,7 @@ if __name__ == "__main__":
         pass
 
     app.loop.create_task(aria2_warmup())
-    app.loop.create_task(fast_telethon.warmup_upload_pool(app, connections=12))
+    app.loop.create_task(fast_telethon.warmup_upload_pool(app, connections=8))
     app.loop.create_task(prayer_reminder_loop())
     app.loop.create_task(ipc_terminal_server())
     app.loop.create_task(terminal_loop())

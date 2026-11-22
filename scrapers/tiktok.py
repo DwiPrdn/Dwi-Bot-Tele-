@@ -37,6 +37,18 @@ _USERNAME_RE = re.compile(r'tiktok\.com/@([A-Za-z0-9_.-]+)')
 
 # Shared persistent aiohttp session per running event loop (DNS cache + TCP/TLS keep-alive)
 _SHARED_SESSIONS: Dict[int, aiohttp.ClientSession] = {}
+# Rate-limit guard for Tier-2 TikWM fallback (TikWM free API allows 1 req/sec)
+_TIKWM_LOCKS: Dict[int, asyncio.Lock] = {}
+_TIKWM_LAST_CALL: Dict[int, float] = {}
+
+
+def _get_tikwm_lock() -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    lock = _TIKWM_LOCKS.get(loop_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TIKWM_LOCKS[loop_id] = lock
+    return lock
 
 
 def _get_shared_session() -> aiohttp.ClientSession:
@@ -302,24 +314,28 @@ class TikTokScraper:
 
     async def _fetch_item_native(
         self, canonical_url: str, post_id: Optional[str]
-    ) -> Tuple[Optional[Dict[str, Any]], str, str]:
+    ) -> Tuple[Optional[Dict[str, Any]], str, str, Optional[int]]:
         """
-        Fetch TikTok SSR page directly and return (item_struct, cookie_header, used_ua).
+        Fetch TikTok SSR page directly and return (item_struct, cookie_header, used_ua, status_code).
         Tries cookieless first across verified native UAs, then cookie_file fallback if needed.
         """
         sess = _get_shared_session()
 
-        attempts: List[Tuple[str, str]] = [(ua, "") for ua in _NATIVE_UAS]
         file_cookies = _load_netscape_cookies(self.cookie_file)
+        has_auth_cookie = any(k in file_cookies for k in ("sessionid=", "sid_tt="))
+        attempts: List[Tuple[str, str]] = [(ua, "") for ua in _NATIVE_UAS]
         if file_cookies:
             attempts.append((_NATIVE_UAS[0], file_cookies))
 
         last_status = None
+        skip_remaining_anon = False
         for ua, extra_cookie in attempts:
+            if skip_remaining_anon and not extra_cookie:
+                continue
             req_headers = {
                 "User-Agent": ua,
                 "Accept": "*/*",
-                "Accept-Language": "en-US,en;q=0.9",
+                "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8",
             }
             if extra_cookie:
                 req_headers["Cookie"] = extra_cookie
@@ -345,7 +361,6 @@ class TikTokScraper:
                                 cookie_map[ck.strip()] = cv.strip()
                     for ck, morsel in resp.cookies.items():
                         cookie_map[ck] = morsel.value
-                    # Also parse raw Set-Cookie headers in case SimpleCookie skips any attribute
                     for raw_sc in resp.headers.getall("Set-Cookie", []):
                         kv = raw_sc.split(";", 1)[0].strip()
                         if "=" in kv:
@@ -356,17 +371,75 @@ class TikTokScraper:
 
                     item, st_code = _parse_item_from_html(html_text, target_id=post_id)
                     if item:
-                        return item, cookie_header, ua
+                        return item, cookie_header, ua, 0
                     last_status = st_code
-                    # 10204/10216/10221/10222 = deleted / private / unavailable; only retry if cookie_file might help
-                    if st_code in (10204, 10217, 10221) and not extra_cookie and not file_cookies:
+                    # Hard server-side status codes: don't waste retries across anonymous UAs
+                    # 10204/10217/10221 = deleted/unavailable, 10222 = private, 10231 = cross_border_violation
+                    if st_code in (10204, 10217, 10221, 10222, 10231):
+                        if not extra_cookie and has_auth_cookie:
+                            skip_remaining_anon = True
+                            continue
                         break
             except Exception as e:
                 logger.warning(f"[TikTok] Native fetch error (UA={ua}): {e}")
 
         if last_status is not None:
             logger.warning(f"[TikTok] Direct extraction returned statusCode={last_status} for {canonical_url}")
-        return None, "", _NATIVE_UAS[0]
+        return None, "", _NATIVE_UAS[0], last_status
+
+    async def _fetch_via_tikwm_fallback(self, url: str) -> Optional[Dict[str, Any]]:
+        """
+        Tier-2 fallback via TikWM public API — ONLY called when Tier-1 native direct scraping fails
+        (e.g. statusCode=10231 regional mismatch). Uses an asyncio.Lock + 1.25s spacing so it
+        never triggers TikWM's 1 req/sec free limit.
+        """
+        sess = _get_shared_session()
+        lock = _get_tikwm_lock()
+        loop_id = id(asyncio.get_running_loop())
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+        }
+
+        async with lock:
+            now = time.monotonic()
+            last = _TIKWM_LAST_CALL.get(loop_id, 0.0)
+            wait_s = 1.25 - (now - last)
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+            _TIKWM_LAST_CALL[loop_id] = time.monotonic()
+
+            try:
+                async with sess.get(
+                    "https://www.tikwm.com/api/",
+                    params={"url": url, "hd": "1"},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status != 200:
+                        logger.warning(f"[TikTok] TikWM fallback HTTP {resp.status}")
+                        return None
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, dict) and data.get("code") == 0 and data.get("data"):
+                        return data["data"]
+                    # If rate-limited once by shared IP, wait 1.5s and retry once
+                    if isinstance(data, dict) and "limit" in str(data.get("msg", "")).lower():
+                        await asyncio.sleep(1.5)
+                        _TIKWM_LAST_CALL[loop_id] = time.monotonic()
+                        async with sess.get(
+                            "https://www.tikwm.com/api/",
+                            params={"url": url, "hd": "1"},
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=15),
+                        ) as resp2:
+                            if resp2.status == 200:
+                                d2 = await resp2.json(content_type=None)
+                                if isinstance(d2, dict) and d2.get("code") == 0 and d2.get("data"):
+                                    return d2["data"]
+                    logger.warning(f"[TikTok] TikWM fallback failed: {str(data)[:180]}")
+            except Exception as e:
+                logger.warning(f"[TikTok] TikWM fallback error: {e}")
+        return None
 
     async def _download_via_aiohttp(
         self, url: str, dest_path: str, headers: Dict[str, str]
@@ -470,12 +543,117 @@ class TikTokScraper:
         # Always normalize /photo/<id> -> /video/<id> so TikTok returns full SSR itemStruct
         canonical_url = f"https://www.tiktok.com/@{username or '_'}/video/{post_id}"
 
-        item, cookie_header, used_ua = await self._fetch_item_native(canonical_url, post_id)
+        item, cookie_header, used_ua, st_code = await self._fetch_item_native(canonical_url, post_id)
         if not item:
-            return {
-                "success": False,
-                "error": "Gagal mengekstrak data dari TikTok (postingan privat, dihapus, atau tidak tersedia).",
-            }
+            # Tier-2 fallback (only when Tier-1 native fails, e.g. statusCode=10231 region mismatch)
+            logger.info(f"[TikTok] Tier-1 native returned statusCode={st_code}, trying Tier-2 TikWM fallback...")
+            clean_url = resolved_url.split("?")[0] if "?" in resolved_url else resolved_url
+            payload = await self._fetch_via_tikwm_fallback(clean_url)
+            if payload:
+                real_id = str(payload.get("id") or payload.get("video_id") or post_id)
+                author_data = payload.get("author") or {}
+                author = author_data.get("unique_id") or author_data.get("nickname") or username or "tiktok_user"
+
+                title = (payload.get("title") or "").strip()
+                content_desc = payload.get("content_desc")
+                if isinstance(content_desc, list) and content_desc:
+                    desc_str = " ".join(str(x).strip() for x in content_desc if str(x).strip())
+                else:
+                    desc_str = str(content_desc or "").strip()
+                caption = desc_str if len(desc_str) > len(title) else title
+                if not caption:
+                    caption = (payload.get("desc") or payload.get("text") or "").strip()
+
+                try:
+                    like_count = int(payload.get("digg_count") or 0)
+                except (ValueError, TypeError):
+                    like_count = 0
+                try:
+                    comment_count = int(payload.get("comment_count") or 0)
+                except (ValueError, TypeError):
+                    comment_count = 0
+
+                fb_headers = {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Referer": "https://www.tiktok.com/",
+                    "Accept": "*/*",
+                }
+
+                downloaded_files: List[str] = []
+                images = payload.get("images")
+                if isinstance(images, list) and len(images) > 0:
+                    jobs = []
+                    for idx, img_url in enumerate(images):
+                        if isinstance(img_url, str) and img_url.startswith("http"):
+                            base_p = os.path.join(self.download_dir, f"tt_{real_id}_{idx}")
+                            jobs.append(
+                                self._download_media_item(
+                                    mirrors=[img_url],
+                                    base_path_no_ext=base_p,
+                                    default_ext="jpg",
+                                    headers=fb_headers,
+                                    use_aria2_first=False,
+                                )
+                            )
+                    if jobs:
+                        results = await asyncio.gather(*jobs, return_exceptions=True)
+                        for res in results:
+                            if isinstance(res, str) and res:
+                                downloaded_files.append(res)
+                else:
+                    mirrors = []
+                    for k in ("hdplay", "play", "wmplay"):
+                        v_url = payload.get(k)
+                        if isinstance(v_url, str) and v_url:
+                            if v_url.startswith("//"):
+                                v_url = "https:" + v_url
+                            elif v_url.startswith("/"):
+                                v_url = "https://www.tikwm.com" + v_url
+                            if v_url.startswith("http") and v_url not in mirrors:
+                                mirrors.append(v_url)
+                    if mirrors:
+                        base_p = os.path.join(self.download_dir, f"tt_{real_id}_0")
+                        est_size = int(payload.get("hd_size") or payload.get("size") or 0)
+                        vid_path = await self._download_media_item(
+                            mirrors=mirrors,
+                            base_path_no_ext=base_p,
+                            default_ext="mp4",
+                            headers=fb_headers,
+                            use_aria2_first=(est_size >= 4 * 1024 * 1024),
+                        )
+                        if vid_path:
+                            downloaded_files.append(vid_path)
+
+                if downloaded_files:
+                    elapsed = time.monotonic() - t0
+                    total_kb = sum(os.path.getsize(p) for p in downloaded_files) / 1024.0
+                    logger.info(
+                        f"[TikTok] Tier-2 fallback OK: {len(downloaded_files)} file(s), "
+                        f"{total_kb:.1f}KB in {elapsed:.2f}s (id={real_id})"
+                    )
+                    return {
+                        "success": True,
+                        "data": {
+                            "username": author,
+                            "caption": caption,
+                            "like_count": like_count,
+                            "reply_count": comment_count,
+                            "downloaded_files": downloaded_files,
+                        },
+                    }
+
+            if st_code == 10231:
+                err_msg = (
+                    "Postingan ini dibatasi region oleh TikTok (cross_border_violation) "
+                    "dan fallback juga tidak dapat mengambil medianya."
+                )
+            elif st_code == 10222:
+                err_msg = "Postingan TikTok bersifat privat."
+            elif st_code in (10204, 10217, 10221):
+                err_msg = "Postingan TikTok sudah dihapus atau tidak tersedia."
+            else:
+                err_msg = "Gagal mengekstrak data dari TikTok (postingan privat, dihapus, atau dibatasi region)."
+            return {"success": False, "error": err_msg}
 
         real_id = str(item.get("id") or post_id)
         author_obj = item.get("author") or {}

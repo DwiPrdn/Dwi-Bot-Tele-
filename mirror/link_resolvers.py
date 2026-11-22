@@ -20,7 +20,9 @@ link DIRECT DOWNLOAD yang bisa langsung ditarik aria2c / downloader:
   Content-Disposition, meta refresh, JavaScript redirect, form submit download,
   dan tombol unduh file arsip/media multi-hop.
 """
+import os
 import re
+import base64
 import asyncio
 import logging
 from urllib.parse import urljoin, urlparse, urlencode, unquote
@@ -205,10 +207,80 @@ async def _resolve_mediafire(session: aiohttp.ClientSession, url: str) -> Tuple[
 
 def _resolve_pixeldrain(url: str) -> Tuple[str, Dict[str, str]]:
     req_headers = {"User-Agent": BROWSER_HEADERS["User-Agent"]}
+    api_key = (os.getenv("PIXELDRAIN_API_KEY") or "").strip()
+    if api_key:
+        b64 = base64.b64encode(f":{api_key}".encode("utf-8")).decode("ascii")
+        req_headers["Authorization"] = f"Basic {b64}"
     m = re.search(r'pixeldrain\.com/(?:u|l)/([a-zA-Z0-9]+)', url)
     if m:
         return f"https://pixeldrain.com/api/file/{m.group(1)}", req_headers
     return url, req_headers
+
+
+async def _resolve_sourceforge(session: aiohttp.ClientSession, url: str) -> Tuple[str, Dict[str, str]]:
+    """
+    Resolve SourceForge project/download URLs directly to the fast CDN mirror (`*.dl.sourceforge.net`)
+    without hitting the 5-second HTML countdown page.
+    Supports:
+      - https://sourceforge.net/projects/<proj>/files/<path>/download
+      - https://sourceforge.net/projects/<proj>/files/<path>
+      - https://sourceforge.net/projects/<proj>/files/latest/download
+      - https://downloads.sourceforge.net/project/<proj>/<path>
+      - https://<mirror>.dl.sourceforge.net/...
+    """
+    # IMPORTANT: Do NOT send Referer: sourceforge.net here — SourceForge redirects requests
+    # with a browser/sourceforge Referer back to the 5s HTML countdown page!
+    sf_headers = {
+        "User-Agent": "Wget/1.21.4",
+        "Accept": "*/*",
+    }
+    low = url.lower()
+
+    # Already a direct mirror node
+    if ".dl.sourceforge.net/" in low:
+        return url, sf_headers
+
+    target = url.strip()
+    # Convert /projects/<proj>/files/<path>(/download)? -> downloads.sourceforge.net/project/<proj>/<path>
+    if "sourceforge.net/projects/" in low and "/files/latest/" not in low:
+        m = re.search(
+            r'sourceforge\.net/projects/([^/]+)/files/(.+?)(?:/download)?(?:[?#].*)?$',
+            target,
+            re.IGNORECASE,
+        )
+        if m:
+            proj = m.group(1)
+            fpath = m.group(2).rstrip("/")
+            target = f"https://downloads.sourceforge.net/project/{proj}/{fpath}?use_mirror=autoselect"
+    elif "downloads.sourceforge.net/" in low and "use_mirror=" not in low:
+        sep = "&" if "?" in target else "?"
+        target = f"{target}{sep}use_mirror=autoselect"
+
+    # Follow redirect headers only (allow_redirects=False) to get direct *.dl.sourceforge.net URL fast
+    current = target
+    for _ in range(6):
+        try:
+            async with session.get(
+                current,
+                headers=sf_headers,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("Location")
+                    if not loc:
+                        break
+                    current = urljoin(current, loc)
+                    if ".dl.sourceforge.net/" in current.lower():
+                        logger.info(f"[SourceForge] Resolved -> {current[:100]}")
+                        return current, sf_headers
+                else:
+                    break
+        except Exception as e:
+            logger.warning(f"[SourceForge] Redirect hop error for {current[:80]}: {e}")
+            break
+
+    return current, sf_headers
 
 
 async def _resolve_gofile(session: aiohttp.ClientSession, url: str) -> Tuple[str, Dict[str, str]]:
@@ -483,7 +555,7 @@ async def _resolve_generic_landing(session: aiohttp.ClientSession, url: str) -> 
             return extracted_link, dl_headers
 
     try:
-        cmd = ["curl", "-s", "-L", "-o", "/dev/null", "-w", "%{url_effective}", "-A", BROWSER_HEADERS["User-Agent"], url]
+        cmd = ["curl", "-s", "-I", "-L", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}", "-A", BROWSER_HEADERS["User-Agent"], url]
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out, _ = await proc.communicate()
         eff_url = out.decode("utf-8").strip()
@@ -511,6 +583,8 @@ async def resolve_direct_url(session: aiohttp.ClientSession, url: str) -> Tuple[
         return await _resolve_mediafire(session, url)
     if "pixeldrain.com" in low:
         return _resolve_pixeldrain(url)
+    if "sourceforge.net" in low:
+        return await _resolve_sourceforge(session, url)
     if "gofile.io" in low:
         return await _resolve_gofile(session, url)
     if "krakenfiles.com" in low:

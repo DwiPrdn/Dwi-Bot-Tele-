@@ -41,9 +41,9 @@ An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTPr
 
 ## Core Highlights
 
-- **High-Throughput MTProto Engine (`uvloop` + `cryptg`)**: Built directly upon Telethon's asynchronous MTProto protocol with a pre-warmed, persistent 16-connection pipelined upload pool (`uploader/fast_telethon.py`), TCP socket tuning, and full parallel album/carousel uploading (including >10 media chunking).
+- **High-Throughput MTProto Engine (`uvloop` + `cryptg`)**: Built directly upon Telethon's asynchronous MTProto protocol with a pre-warmed, persistent `ConnectionTcpAbridged` pipelined pool (`uploader/fast_telethon.py`) featuring adaptive FIFO-reservation pacing (~28 MB/s sustained), parallel `UploadMediaRequest` resolution (`InvokeWithoutUpdatesRequest`), priority-ordered >10 media album chunking, and parallel MTProto `fast_download`.
 - **Modern Python (3.12+)**: Utilizes modern Python features including PEP 701 inline f-string syntax, full type handling, and `audioop-lts` compatibility on Python 3.13 / 3.14+.
-- **Native Direct Scrapers & Persistent Aria2 Daemon**: Cookieless direct HTTP/SSR extractions (including a 100% API-less, library-less native TikTok scraper) paired with a persistent 16-concurrency `aria2c` JSON-RPC daemon and keep-alive `aiohttp` fallback.
+- **Native Direct Scrapers & Persistent Aria2 Daemon**: Cookieless direct HTTP/SSR extractions (including a native TikTok SSR scraper with rate-limit-safe TikWM fallback for geo-restricted posts and parallel 16-connection `aria2c` YouTube downloads up to 4K 2160p) paired with a persistent 16-concurrency `aria2c` JSON-RPC daemon and adaptive fallback.
 - **Context-Aware Gemini 3.5 AI Helper**: Rich Telegram HTML rendering (headings, code blocks, tables, blockquotes, spoilers) backed by per-chat isolated SQLite WAL memory so the AI can search & assist live group conversations.
 - **2x Supersampled Sticker Engine**: High-fidelity quotation rendering with anti-aliasing, rounded avatar cropping, and dynamic Telegram palette colors downsampled via Lanczos filtering.
 - **Enterprise-Grade Terminal REPL**: Manage chats, monitor real-time message streams, reply, upload server files, and execute maintenance commands directly from your server shell.
@@ -81,13 +81,13 @@ Granular permission system for bot owners and super users to control which bot c
 ### 3. Universal Media Downloader
 Send any supported media URL into the chat, and the bot automatically resolves, downloads, and sends the highest available quality media:
 - **Instagram**: Fast cookieless scraper for Reels, single posts, and multi-slide carousels (mix of photos and videos); automatic cookie fallback for private/restricted posts.
-- **TikTok**: 100% native direct SSR scraper (no third-party API limits, no `yt-dlp`) supporting watermark-free HD H.264 MP4 videos and parallel full-resolution photo carousel slideshows.
-- **YouTube & Shorts**: High-definition video downloads and direct MP3 audio conversion with metadata.
+- **TikTok**: Native direct SSR scraper (zero `yt-dlp`) supporting watermark-free HD H.264 MP4 videos and parallel full-resolution photo carousel slideshows, with a rate-limit-safe TikWM fallback only for geo-restricted links.
+- **YouTube, Shorts & Community**: Parallel 16-connection `aria2c` video+audio downloader with zero-reencode `ffmpeg` remux, auto-detected Deno/Node JS runtime, live progress bar (`Downloading → Merging → Uploading`), configurable `/vidset` (360p → 4K 2160p / Best) + inline resolution override (`4k https://youtu.be/...`), cookieless Community Post multi-image scraping, and direct MP3 audio conversion.
 - **Twitter / X**: Best-resolution MP4 downloads and complete multi-image albums.
 - **Threads & Facebook**: Cookieless extraction for public videos, Reels, and high-resolution photo posts.
 - **Pinterest**: Video pins, animated GIFs, and high-res images.
 - **Additional Platforms**: Reddit (muxed audio/video), Bluesky, CapCut templates, and Pixiv illustrations.
-- **Persistent Aria2 Daemon & Fast MTProto Uploads**: Shared `aria2c` JSON-RPC daemon (up to 16 concurrent multi-connection downloads, 128MB disk cache) paired with a pre-warmed 16-connection pipelined Telethon upload pool for near-instant single and album delivery.
+- **Persistent Aria2 Daemon & Fast MTProto Engine**: Shared `aria2c` JSON-RPC daemon (16-connection segmented downloads up to 500+ MB/s, 128MB disk cache, adaptive 16→4 step-down) paired with a pre-warmed `ConnectionTcpAbridged` MTProto upload pool (~28 MB/s sustained, 10x faster parallel album resolution, >10 media priority chunking).
 
 ### 4. Music & Audio Suite (`/msc`)
 - **Interactive Multi-Platform Search**: Search by song name or lyrics (`/msc <title>`); switch between YouTube, Spotify, and SoundCloud sources via inline buttons.
@@ -135,13 +135,13 @@ Send any supported media URL into the chat, and the bot automatically resolves, 
 - **Moderation Actions**: `/ban`, `/unban`, `/mute`, `/unmute`, `/kick`, and user identity card `/info`.
 
 ### 8. Cloud Storage Mirroring (`/mirror`)
-- **Direct Gofile Uploads**: Mirror files up to 2GB directly into Gofile.io storage.
+- **High-Speed Streaming Gofile Uploads**: 4MB async streaming multipart uploader with explicit `Content-Length` and least-loaded regional server selection, mirroring files up to 2GB directly into Gofile.io storage.
 - **Multi-Source Ingestion**:
-  - Reply to any Telegram file, document, video, or audio with `/mirror`.
-  - Pass direct HTTP/HTTPS download links.
-  - Automatic link resolution for Google Drive, Mediafire, and Mega.nz.
-- **Real-Time Visual Telemetry**: ASCII progress bar displaying transferred size, upload rate (MB/s), elapsed time, and ETA.
-- **Gofile Account Integration**: Set `GOFILE_TOKEN` in `.env` to store mirrored files in your personal account folder.
+  - Reply to any Telegram file, document, video, or audio with `/mirror` (accelerated via parallel MTProto `fast_download`).
+  - Pass direct HTTP/HTTPS download links (accelerated via persistent 16-connection `aria2c`).
+  - Automatic link resolution for Google Drive, Mediafire, SourceForge, Pixeldrain (with optional `PIXELDRAIN_API_KEY` Basic Auth), and Mega.nz.
+- **Real-Time Visual Telemetry**: ASCII progress bar displaying transferred size, upload/download rate (MB/s), elapsed time, and ETA.
+- **Account Integration**: Set `GOFILE_TOKEN` (and optional `PIXELDRAIN_API_KEY`) in `.env` to mirror into your Gofile account folder and authenticate Pixeldrain downloads.
 
 ### 9. Automated Prayer Alerts & Adzan
 - **Daily Prayer Times (`/praytime [city]`)**: Calculates exact prayer times (Subuh, Terbit, Dzuhur, Ashar, Maghrib, Isya) and shows a countdown to the next prayer.
@@ -315,8 +315,8 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 │
 ├── scrapers/                   # Universal media extractors
 │   ├── ig.py                   # Instagram scraper (cookieless + cookie fallback)
-│   ├── tiktok.py               # Native API-less TikTok SSR video & parallel photo slideshow scraper
-│   ├── youtube.py              # YouTube video, Shorts, Community posts, and audio extractor
+│   ├── tiktok.py               # Native TikTok SSR video & carousel scraper (rate-limit-safe TikWM fallback)
+│   ├── youtube.py              # Parallel 16-conn aria2c YouTube downloader (144p-4K), Shorts & cookieless Community posts
 │   ├── twitter.py              # Twitter / X media downloader
 │   ├── threads.py              # Cookieless Threads post, carousel & video extractor
 │   ├── facebook.py             # Facebook public videos & Reels downloader
@@ -342,13 +342,13 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 │   └── fonts/                  # Official Formula1 and MotoGP display typography
 │
 ├── mirror/                     # Cloud mirror & link resolvers
-│   ├── gofile_upload.py        # Gofile uploader with ASCII progress bar
+│   ├── gofile_upload.py        # 4MB streaming Gofile uploader with live progress bar & regional fallback
 │   ├── gofile_api.py           # Gofile API integration client
-│   ├── link_resolvers.py       # Direct download resolvers (GDrive, Mediafire)
+│   ├── link_resolvers.py       # Direct download resolvers (GDrive, Mediafire, SourceForge, Pixeldrain)
 │   └── mega_dl.py              # Mega.nz link extractor & downloader
 │
-├── uploader/                   # Telethon MTProto upload acceleration
-│   └── fast_telethon.py        # Pre-warmed 16-conn pipelined MTProto uploader (single & >10 album support)
+├── uploader/                   # Telethon MTProto transfer acceleration
+│   └── fast_telethon.py        # Pre-warmed TcpAbridged MTProto uploader (~28MB/s, >10 album turbo) & parallel downloader
 │
 └── dbbot/                      # Persistent runtime storage
     ├── db_chat/                # Group permissions, filters, notes, verify settings & chat_memory.db
@@ -538,10 +538,11 @@ GEMINI_KEYS=AIzaSyA...,AIzaSyB...
 MODEL_NAME=gemini-3.5-flash-lite
 
 # ==========================================
-# Cloud Mirror (Gofile.io) - Opsional
-# Token akun Gofile (kosongkan jika guest upload)
+# Cloud Mirror (Gofile.io & Pixeldrain) - Opsional
+# Token akun Gofile & API key Pixeldrain (opsional)
 # ==========================================
 GOFILE_TOKEN=
+PIXELDRAIN_API_KEY=
 
 # ==========================================
 # Direktori Basis Bot (Opsional)
