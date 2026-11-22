@@ -41,7 +41,7 @@ An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTPr
 
 ## Core Highlights
 
-- **High-Throughput MTProto Engine (`uvloop` + `cryptg`)**: Built directly upon Telethon's asynchronous MTProto protocol with a pre-warmed, persistent `ConnectionTcpAbridged` pipelined pool (`uploader/fast_telethon.py`) featuring adaptive FIFO-reservation pacing (~28 MB/s sustained), parallel `UploadMediaRequest` resolution (`InvokeWithoutUpdatesRequest`), priority-ordered >10 media album chunking, and parallel MTProto `fast_download`.
+- **High-Throughput MTProto Engine (`uvloop` + `cryptg`)**: Built directly upon Telethon's asynchronous MTProto protocol with a pre-warmed, persistent `ConnectionTcpAbridged` pipelined pool (`uploader/fast_telethon.py`) featuring adaptive FIFO-reservation pacing (up to 28 MB/s), parallel `UploadMediaRequest` resolution (`InvokeWithoutUpdatesRequest`), priority-ordered >10 media album chunking, and parallel MTProto `fast_download`.
 - **Modern Python (3.12+)**: Utilizes modern Python features including PEP 701 inline f-string syntax, full type handling, and `audioop-lts` compatibility on Python 3.13 / 3.14+.
 - **Native Direct Scrapers & Persistent Aria2 Daemon**: Cookieless direct HTTP/SSR extractions (including a native TikTok SSR scraper with rate-limit-safe TikWM fallback for geo-restricted posts and parallel 16-connection `aria2c` YouTube downloads up to 4K 2160p) paired with a persistent 16-concurrency `aria2c` JSON-RPC daemon and adaptive fallback.
 - **Context-Aware Gemini 3.5 AI Helper**: Rich Telegram HTML rendering (headings, code blocks, tables, blockquotes, spoilers) backed by per-chat isolated SQLite WAL memory so the AI can search & assist live group conversations.
@@ -87,7 +87,7 @@ Send any supported media URL into the chat, and the bot automatically resolves, 
 - **Threads & Facebook**: Cookieless extraction for public videos, Reels, and high-resolution photo posts.
 - **Pinterest**: Video pins, animated GIFs, and high-res images.
 - **Additional Platforms**: Reddit (muxed audio/video), Bluesky, CapCut templates, and Pixiv illustrations.
-- **Persistent Aria2 Daemon & Fast MTProto Engine**: Shared `aria2c` JSON-RPC daemon (16-connection segmented downloads up to 500+ MB/s, 128MB disk cache, adaptive 16→4 step-down) paired with a pre-warmed `ConnectionTcpAbridged` MTProto upload pool (~28 MB/s sustained, 10x faster parallel album resolution, >10 media priority chunking).
+- **Persistent Aria2 Daemon & Fast MTProto Engine**: Shared `aria2c` JSON-RPC daemon (16-connection segmented downloads up to 500+ MB/s, 128MB disk cache, adaptive 16→4 step-down) paired with a pre-warmed `ConnectionTcpAbridged` MTProto upload pool (up to 28 MB/s, 10x faster parallel album resolution, >10 media priority chunking).
 
 ### 4. Music & Audio Suite (`/msc`)
 - **Interactive Multi-Platform Search**: Search by song name or lyrics (`/msc <title>`); switch between YouTube, Spotify, and SoundCloud sources via inline buttons.
@@ -348,7 +348,7 @@ When running as a background daemon or systemd service (`botwikwik.service` / `t
 │   └── mega_dl.py              # Mega.nz link extractor & downloader
 │
 ├── uploader/                   # Telethon MTProto transfer acceleration
-│   └── fast_telethon.py        # Pre-warmed TcpAbridged MTProto uploader (~28MB/s, >10 album turbo) & parallel downloader
+│   └── fast_telethon.py        # Pre-warmed TcpAbridged MTProto uploader (up to 28 MB/s, >10 album turbo) & parallel downloader
 │
 └── dbbot/                      # Persistent runtime storage
     ├── db_chat/                # Group permissions, filters, notes, verify settings & chat_memory.db
