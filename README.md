@@ -554,6 +554,7 @@ BASE_PATH=
 
 ## Notes
 
+- **Speed Disclaimer**: Peak transfer speeds (up to 28 MB/s MTProto uploads & up to 500+ MB/s `aria2c` downloads) require hosting on a high-bandwidth **VPS** with low latency to your Telegram Data Center (e.g., AWS/GCP/DO Singapore for DC 5). Actual speeds on home networks, mobile/Termux, or lower-tier servers will depend on your connection bandwidth and distance to Telegram's DC.
 - Having a permission issue? Use `sudo python3 main.py` to run the bot script (or check `dbbot/` ownership).
 - Some features are still WIP.
 
