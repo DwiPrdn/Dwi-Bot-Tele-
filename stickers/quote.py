@@ -271,27 +271,65 @@ def _truncate_text(draw_ctx: ImageDraw.ImageDraw, text: str, font: ImageFont.Ima
     return "..."
 
 
+def _draw_custom_rounded_mask(
+    mdraw: ImageDraw.ImageDraw,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    r_tl: int,
+    r_tr: int,
+    r_br: int,
+    r_bl: int,
+):
+    """Menggambar rounded rectangle dengan radius berbeda di tiap sudut (fill penuh lalu ukir 4 sudut luar)."""
+    w = x1 - x0 + 1
+    h = y1 - y0 + 1
+    max_r = min(w // 2, h // 2)
+    r_tl = max(0, min(r_tl, max_r))
+    r_tr = max(0, min(r_tr, max_r))
+    r_br = max(0, min(r_br, max_r))
+    r_bl = max(0, min(r_bl, max_r))
+
+    # Fill entire rectangle solid, then carve each corner cleanly with an exact quarter circle
+    mdraw.rectangle((x0, y0, x1, y1), fill=255)
+    if r_tl > 0:
+        mdraw.rectangle((x0, y0, x0 + r_tl - 1, y0 + r_tl - 1), fill=0)
+        mdraw.pieslice((x0, y0, x0 + 2 * r_tl, y0 + 2 * r_tl), 180, 270, fill=255)
+    if r_tr > 0:
+        mdraw.rectangle((x1 - r_tr + 1, y0, x1, y0 + r_tr - 1), fill=0)
+        mdraw.pieslice((x1 - 2 * r_tr, y0, x1, y0 + 2 * r_tr), 270, 360, fill=255)
+    if r_br > 0:
+        mdraw.rectangle((x1 - r_br + 1, y1 - r_br + 1, x1, y1), fill=0)
+        mdraw.pieslice((x1 - 2 * r_br, y1 - 2 * r_br, x1, y1), 0, 90, fill=255)
+    if r_bl > 0:
+        mdraw.rectangle((x0, y1 - r_bl + 1, x0 + r_bl - 1, y1), fill=0)
+        mdraw.pieslice((x0, y1 - 2 * r_bl, x0 + 2 * r_bl, y1), 90, 180, fill=255)
+
+
 def _draw_quotly_bubble(
     canvas: Image.Image,
     bx: int,
     by: int,
     bw: int,
     bh: int,
-    radius: int,
+    r_tl: int,
+    r_tr: int,
+    r_br: int,
+    r_bl: int,
     with_tail: bool,
     scale: int,
 ):
     """
-    Menggambar bubble autentik khas QuotLy:
-    - Gradien dark plum-indigo halus (#31293d -> #241e2d)
-    - Sudut membulat besar (plush pill corners)
-    - Ekor melengkung sweeping lembut di sudut kiri bawah (identik dengan QuotLy)
+    Menggambar bubble autentik khas QuotLy (mendukung multi-message stacked corners):
+    - Gradien dark plum-indigo halus (#31293d -> #241e2d) + subtle edge sheen
+    - Sudut kiri atas/bawah kecil (tight corner) saat menyambung antar pesan dari pengirim yang sama
+    - Sudut kanan membulat besar (plush pill) & ekor melengkung sweeping pada pesan terakhir pengirim
     """
-    tail_w = 18 * scale
-    tail_h = 34 * scale
+    tail_w = 16 * scale
+    tail_h = min(30 * scale, max(16 * scale, bh // 2))
     full_w = bw + (tail_w if with_tail else 0)
     ox = tail_w if with_tail else 0
-    eff_r = min(radius, bh // 2, bw // 2)
 
     # Subtle vertical QuotLy dark-plum gradient (#31293d -> #241e2d)
     grad = Image.new("RGBA", (full_w, bh), (0, 0, 0, 0))
@@ -313,21 +351,29 @@ def _draw_quotly_bubble(
     mask = Image.new("L", (full_w, bh), 0)
     mdraw = ImageDraw.Draw(mask)
 
+    _draw_custom_rounded_mask(
+        mdraw,
+        ox, 0, ox + bw - 1, bh - 1,
+        r_tl=r_tl, r_tr=r_tr, r_br=r_br,
+        r_bl=0 if with_tail else r_bl,
+    )
+
     if with_tail:
-        mdraw.rounded_rectangle(
-            (ox, 0, ox + bw - 1, bh - 1),
-            radius=eff_r,
-            corners=(True, True, True, False),
-            fill=255,
-        )
         # Sweeping concave QuotLy tail on bottom-left
         mdraw.rectangle((0, bh - tail_h, ox + 2, bh - 1), fill=255)
         mdraw.ellipse((-tail_w, bh - 2 * tail_h, tail_w, bh - 1), fill=0)
-    else:
-        mdraw.rounded_rectangle((ox, 0, ox + bw - 1, bh - 1), radius=eff_r, fill=255)
 
     bubble = Image.new("RGBA", (full_w, bh), (0, 0, 0, 0))
     bubble.paste(grad, (0, 0), mask)
+
+    # Subtle crisp outer glass-like rim highlight (matching QuotLy's clean edge finish)
+    from PIL import ImageFilter
+    edge = mask.filter(ImageFilter.FIND_EDGES)
+    rim_tint = Image.new("RGBA", (full_w, bh), (255, 255, 255, 34))
+    rim_layer = Image.new("RGBA", (full_w, bh), (0, 0, 0, 0))
+    rim_layer.paste(rim_tint, (0, 0), edge)
+    bubble = Image.alpha_composite(bubble, rim_layer)
+
     canvas.alpha_composite(bubble, (bx - ox, by))
 
 
@@ -416,12 +462,12 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
         "member": {"pill": None,                "fg": "#9188a0", "is_pill": False},
     }
 
-    pad_x = 28 * SCALE
-    pad_y = 20 * SCALE
-    avatar_size = 84 * SCALE
-    max_bubble_w = 450 * SCALE
-    min_bubble_w = 210 * SCALE
-    line_h = 42 * SCALE
+    pad_x = 26 * SCALE
+    pad_y = 18 * SCALE
+    avatar_size = 76 * SCALE
+    max_bubble_w = 620 * SCALE
+    min_bubble_w = 130 * SCALE
+    line_h = 40 * SCALE
     text_color = "#f2f1f5"
 
     dummy_img = Image.new("RGBA", (1, 1))
@@ -517,7 +563,7 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
         line_widths = [_measure_rich_width(draw_d, l, font_text) for l in lines]
         max_line_w = max(line_widths) if line_widths else 0
 
-        content_w = max(header_row_w, max_line_w, media_w, 120 * SCALE)
+        content_w = max(header_row_w, max_line_w, media_w, 72 * SCALE)
         if has_reply:
             r_est = max(
                 _measure_rich_width(draw_d, str(reply_sender), font_reply_name),
@@ -529,15 +575,16 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
 
         h_calc = pad_y
         if show_name:
-            h_calc += name_h + 12 * SCALE
+            h_calc += name_h + 11 * SCALE
         if has_reply:
             h_calc += reply_h + 10 * SCALE
         if media_img:
             h_calc += media_h + (10 * SCALE if lines else 0)
         if lines:
             h_calc += len(lines) * line_h
-        h_calc += pad_y - 2 * SCALE
-        bubble_h = max(h_calc, avatar_size + 12 * SCALE)
+        h_calc += pad_y - 4 * SCALE
+        # Hanya jaga tinggi minimal sebesar avatar pada bubble tunggal; bubble lanjutan (multi-msg) ramping pas konten!
+        bubble_h = max(h_calc, avatar_size + 8 * SCALE) if (not is_same and is_last_in_group) else max(h_calc, 56 * SCALE)
 
         msg_total_w = avatar_size + 22 * SCALE + bubble_w + 10 * SCALE
         max_total_w = max(max_total_w, msg_total_w)
@@ -569,9 +616,11 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
         })
 
     total_canvas_h = 10 * SCALE
-    for cb in computed_bubbles:
-        gap = 8 * SCALE if cb["is_same"] else 16 * SCALE
-        total_canvas_h += cb["bubble_h"] + gap
+    for i_cb, cb in enumerate(computed_bubbles):
+        total_canvas_h += cb["bubble_h"]
+        if i_cb + 1 < len(computed_bubbles):
+            nxt_same = computed_bubbles[i_cb + 1]["is_same"]
+            total_canvas_h += (4 * SCALE if nxt_same else 16 * SCALE)
     total_canvas_h += 10 * SCALE
     total_canvas_w = max_total_w
 
@@ -579,9 +628,10 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
     draw = ImageDraw.Draw(canvas)
 
     cur_y = 10 * SCALE
-    radius = 34 * SCALE  # Signature plush QuotLy pill corner radius
+    big_r = 34 * SCALE    # Signature plush QuotLy pill corner radius
+    small_r = 8 * SCALE   # Tight kissing left corner for grouped multi-messages
 
-    for cb in computed_bubbles:
+    for i_cb, cb in enumerate(computed_bubbles):
         m = cb["msg"]
         peer = cb["peer"]
         reply_peer = cb["reply_peer"]
@@ -595,10 +645,18 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
         bx = 4 * SCALE + avatar_size + 18 * SCALE
         by = cur_y
 
-        # QuotLy signature dark-plum gradient bubble + sweeping tail
+        # Per-corner radii matching QuotLy multi-message stacking:
+        # - Top of stack:    TL=big,   TR=big, BR=big, BL=small
+        # - Middle of stack: TL=small, TR=big, BR=big, BL=small
+        # - Bottom of stack: TL=small, TR=big, BR=big, BL=tail
+        # - Standalone:      TL=big,   TR=big, BR=big, BL=tail
+        r_tl = small_r if is_same else big_r
+        r_bl = small_r if not is_last else 0
+
         _draw_quotly_bubble(
             canvas, bx, by, bubble_w, bubble_h,
-            radius=radius, with_tail=is_last, scale=SCALE,
+            r_tl=r_tl, r_tr=big_r, r_br=big_r, r_bl=r_bl,
+            with_tail=is_last, scale=SCALE,
         )
 
         # Big crisp circular avatar flush with bottom of sender's last bubble
@@ -695,7 +753,11 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
             _draw_rich_text(canvas, draw, (bx + pad_x, inner_y), l, fill=text_color, font=font_text)
             inner_y += line_h
 
-        cur_y += bubble_h + (8 * SCALE if is_same else 16 * SCALE)
+        if i_cb + 1 < len(computed_bubbles):
+            nxt_same = computed_bubbles[i_cb + 1]["is_same"]
+            cur_y += bubble_h + (4 * SCALE if nxt_same else 16 * SCALE)
+        else:
+            cur_y += bubble_h
 
     # Downsample kanvas ke standar stiker Telegram (sisi terpanjang tepat 512px)
     max_d = max(total_canvas_w, total_canvas_h)
