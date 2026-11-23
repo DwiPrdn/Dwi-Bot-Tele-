@@ -63,6 +63,27 @@ CJK_CANDIDATES = [
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 ]
 
+SYM_REG_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    os.path.join(BASE_DIR, "fonts", "wqy-microhei.ttc"),
+]
+
+SYM_BOLD_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    os.path.join(BASE_DIR, "fonts", "wqy-microhei.ttc"),
+]
+
+JAVA_REG_CANDIDATES = [
+    "/usr/share/fonts/truetype/noto/NotoSansJavanese-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansJavanese-Bold.ttf",
+]
+
+JAVA_BOLD_CANDIDATES = [
+    "/usr/share/fonts/truetype/noto/NotoSansJavanese-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansJavanese-Regular.ttf",
+]
+
 EMOJI_FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
@@ -72,7 +93,7 @@ EMOJI_FONT_CANDIDATES = [
 _EMOJI_FONT_PATH: Optional[str] = next((p for p in EMOJI_FONT_CANDIDATES if os.path.exists(p)), None)
 _EMOJI_FONT_OBJ: Optional[ImageFont.FreeTypeFont] = None
 _EMOJI_GLYPH_CACHE: Dict[Tuple[str, int], Optional[Image.Image]] = {}
-_CJK_FONT_CACHE: Dict[int, Optional[ImageFont.FreeTypeFont]] = {}
+_FALLBACK_FONT_CACHE: Dict[Tuple[str, int, bool], Optional[ImageFont.FreeTypeFont]] = {}
 
 _EMOJI_CLUSTER_RE = re.compile(
     r"(?:"
@@ -84,7 +105,11 @@ _EMOJI_CLUSTER_RE = re.compile(
     r")"
 )
 
-_NON_LATIN_RE = re.compile(r"[\u2E80-\u9FFF\uAC00-\uD7AF\u3040-\u30FF\uFF00-\uFFEF]+")
+_SCRIPT_RE = re.compile(
+    r"(?P<java>[\uA980-\uA9DF]+)"
+    r"|(?P<cjk>[\u2E80-\u9FFF\uAC00-\uD7AF\u3040-\u30FF\uFF00-\uFFEF]+)"
+    r"|(?P<sym>[\u2100-\u27FF\u2900-\u2BFF\u0250-\u02AF\u1D00-\u1DBF]+)"
+)
 
 
 def _get_font(size: int = 24, bold: bool = False) -> ImageFont.ImageFont:
@@ -92,24 +117,33 @@ def _get_font(size: int = 24, bold: bool = False) -> ImageFont.ImageFont:
     for path in cands:
         if os.path.exists(path):
             try:
-                return ImageFont.truetype(path, size)
+                f = ImageFont.truetype(path, size)
+                f._is_bold_hint = bold  # type: ignore[attr-defined]
+                return f
             except Exception:
                 pass
     return ImageFont.load_default()
 
 
-def _get_cjk_font(size: int) -> Optional[ImageFont.FreeTypeFont]:
-    if size in _CJK_FONT_CACHE:
-        return _CJK_FONT_CACHE[size]
-    for path in CJK_CANDIDATES:
+def _get_script_font(kind: str, size: int, bold: bool = False) -> Optional[ImageFont.FreeTypeFont]:
+    key = (kind, size, bold)
+    if key in _FALLBACK_FONT_CACHE:
+        return _FALLBACK_FONT_CACHE[key]
+    if kind == "java":
+        cands = JAVA_BOLD_CANDIDATES if bold else JAVA_REG_CANDIDATES
+    elif kind == "sym":
+        cands = SYM_BOLD_CANDIDATES if bold else SYM_REG_CANDIDATES
+    else:
+        cands = CJK_CANDIDATES
+    for path in cands:
         if os.path.exists(path):
             try:
                 f = ImageFont.truetype(path, size)
-                _CJK_FONT_CACHE[size] = f
+                _FALLBACK_FONT_CACHE[key] = f
                 return f
             except Exception:
                 pass
-    _CJK_FONT_CACHE[size] = None
+    _FALLBACK_FONT_CACHE[key] = None
     return None
 
 
@@ -180,10 +214,10 @@ def _split_rich_runs(text: str) -> List[Tuple[str, str]]:
 
 def _append_text_subruns(chunk: str, out: List[Tuple[str, str]]):
     p = 0
-    for m in _NON_LATIN_RE.finditer(chunk):
+    for m in _SCRIPT_RE.finditer(chunk):
         if m.start() > p:
             out.append((chunk[p:m.start()], "latin"))
-        out.append((m.group(0), "cjk"))
+        out.append((m.group(0), m.lastgroup or "cjk"))
         p = m.end()
     if p < len(chunk):
         out.append((chunk[p:], "latin"))
@@ -197,8 +231,8 @@ def _measure_rich_width(draw_ctx: ImageDraw.ImageDraw, text: str, font: ImageFon
     if not text:
         return 0
     fsize = _font_pixel_size(font)
+    is_bold = bool(getattr(font, "_is_bold_hint", False))
     emoji_px = max(12, int(round(fsize * 1.02)))
-    cjk_font = None
     total_w = 0.0
     for seg, kind in _split_rich_runs(text):
         if kind == "emoji":
@@ -206,10 +240,13 @@ def _measure_rich_width(draw_ctx: ImageDraw.ImageDraw, text: str, font: ImageFon
             if glyph is not None:
                 total_w += glyph.width + max(2, fsize // 18)
                 continue
-        elif kind == "cjk":
-            if cjk_font is None:
-                cjk_font = _get_cjk_font(fsize) or font
-            total_w += draw_ctx.textlength(seg, font=cjk_font)
+            # Not a color emoji (e.g. kaomoji ◡ or text heart ♡) -> fallback to DejaVuSans symbol font
+            sf = _get_script_font("sym", fsize, bold=is_bold) or font
+            total_w += draw_ctx.textlength(seg, font=sf)
+            continue
+        elif kind in ("cjk", "sym", "java"):
+            sf = _get_script_font(kind, fsize, bold=is_bold) or font
+            total_w += draw_ctx.textlength(seg, font=sf)
             continue
         total_w += draw_ctx.textlength(seg, font=font)
     return int(round(total_w))
@@ -227,11 +264,11 @@ def _draw_rich_text(
         return
     x, y = xy
     fsize = _font_pixel_size(font)
+    is_bold = bool(getattr(font, "_is_bold_hint", False))
     emoji_px = max(12, int(round(fsize * 1.02)))
     ref_bb = draw_ctx.textbbox((0, 0), "Ag", font=font)
     ref_top = ref_bb[1]
     ref_h = max(1, ref_bb[3] - ref_bb[1])
-    cjk_font = None
     cur_x = float(x)
 
     for seg, kind in _split_rich_runs(text):
@@ -242,11 +279,15 @@ def _draw_rich_text(
                 canvas.alpha_composite(glyph, (int(round(cur_x)), gy))
                 cur_x += glyph.width + max(2, fsize // 18)
                 continue
-        elif kind == "cjk":
-            if cjk_font is None:
-                cjk_font = _get_cjk_font(fsize) or font
-            draw_ctx.text((cur_x, y), seg, fill=fill, font=cjk_font)
-            cur_x += draw_ctx.textlength(seg, font=cjk_font)
+            # Not a color emoji (e.g. kaomoji ◡ or text heart ♡) -> fallback to DejaVuSans symbol font
+            sf = _get_script_font("sym", fsize, bold=is_bold) or font
+            draw_ctx.text((cur_x, y), seg, fill=fill, font=sf)
+            cur_x += draw_ctx.textlength(seg, font=sf)
+            continue
+        elif kind in ("cjk", "sym", "java"):
+            sf = _get_script_font(kind, fsize, bold=is_bold) or font
+            draw_ctx.text((cur_x, y), seg, fill=fill, font=sf)
+            cur_x += draw_ctx.textlength(seg, font=sf)
             continue
         draw_ctx.text((cur_x, y), seg, fill=fill, font=font)
         cur_x += draw_ctx.textlength(seg, font=font)
@@ -548,10 +589,20 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
                     else:
                         if curr:
                             lines.append(" ".join(curr))
-                            curr = [w]
-                        else:
-                            lines.append(w)
                             curr = []
+                        # Break very long single tokens (e.g. URLs) cleanly across lines so nothing overflows bubble edge
+                        if _measure_rich_width(draw_d, w, font_text) > line_w_limit:
+                            chunk = ""
+                            for ch in w:
+                                if chunk and _measure_rich_width(draw_d, chunk + ch, font_text) > line_w_limit:
+                                    lines.append(chunk)
+                                    chunk = ch
+                                else:
+                                    chunk += ch
+                            if chunk:
+                                curr = [chunk]
+                        else:
+                            curr = [w]
                 if curr:
                     lines.append(" ".join(curr))
 

@@ -8160,17 +8160,18 @@ async def cmd_qu(event):
         # Ambil pesan-pesan yang akan di-quote (gunakan get_messages by IDs agar tidak memicu GetHistoryRequest bot restriction)
         raw_msgs = []
         if reply and count > 1:
+            raw_msgs = [reply]
             try:
-                candidate_ids = list(range(reply.id, min(event.id, reply.id + count + 8)))
-                fetched = await app.get_messages(event.chat_id, ids=candidate_ids)
-                if fetched:
-                    if not isinstance(fetched, list):
-                        fetched = [fetched]
-                    raw_msgs = [m for m in fetched if m and m.id < event.id and not getattr(m, 'action', None)][:count]
+                candidate_ids = list(range(reply.id + 1, min(event.id, reply.id + count + 35)))
+                if candidate_ids:
+                    fetched = await app.get_messages(event.chat_id, ids=candidate_ids)
+                    if fetched:
+                        if not isinstance(fetched, list):
+                            fetched = [fetched]
+                        following = [m for m in fetched if m and m.id > reply.id and m.id < event.id and not getattr(m, 'action', None)]
+                        raw_msgs.extend(following[:count - 1])
             except Exception as fetch_err:
                 logger.warning(f"[cmd_qu] Gagal get_messages by IDs: {fetch_err}, fallback ke reply")
-            if not raw_msgs:
-                raw_msgs = [reply]
         elif reply:
             raw_msgs = [reply]
         else:
@@ -8242,11 +8243,11 @@ async def cmd_qu(event):
                 except Exception as med_err:
                     logger.debug(f"[cmd_qu] Gagal download media: {med_err}")
 
-            # Teks pesan
+            # Teks pesan (gunakan raw_text agar simbol markdown seperti ` atau ** tidak bocor)
             if custom_text and len(raw_msgs) == 1:
                 text = custom_text
             else:
-                text = m.text or getattr(m, 'message', '') or ""
+                text = m.raw_text or getattr(m, 'message', '') or ""
 
             # Balasan pesan (reply quote preview)
             reply_sender_name = None
@@ -8262,7 +8263,7 @@ async def cmd_qu(event):
                             i_first = getattr(inner_sender, 'first_name', '') or ''
                             i_last = getattr(inner_sender, 'last_name', '') or ''
                             reply_sender_name = f"{i_first} {i_last}".strip() or getattr(inner_sender, 'title', '') or getattr(inner_sender, 'username', '') or "User"
-                        reply_snippet = inner_reply.text or getattr(inner_reply, 'message', '') or ("[Stiker]" if getattr(inner_reply, 'sticker', None) else "[Media]")
+                        reply_snippet = inner_reply.raw_text or getattr(inner_reply, 'message', '') or ("[Stiker]" if getattr(inner_reply, 'sticker', None) else "[Media]")
                 except Exception:
                     pass
 
