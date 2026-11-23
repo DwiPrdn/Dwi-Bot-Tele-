@@ -1,21 +1,21 @@
 """
 stickers/quote.py
 
-Modul pembuat sticker quotation chat 100% autentik seperti chat Telegram asli (ala Quotly / Telegram Night Mode).
-Mendukung:
-- Desain bubble incoming asli Telegram (#182533) dengan ekor melengkung (curved tail) & timestamp HH:MM
-- Warna nama resmi Telegram berdasarkan user_id (tanpa background norak/berlebihan)
-- Font Roboto asli Telegram (+ fallback CJK wqy-microhei + full Color Emoji via NotoColorEmoji.ttf)
-- Render chat tunggal maupun multiple chat bertingkat (/qu 2, /qu 3, dst.)
-- Reply preview block bergaya native Telegram dengan tint warna pengirim balasan
-- Media di dalam quote (Stiker statis WebP, Stiker video WebM, & Foto bersudut membulat)
-- Supersampling 2x (Ultra High-Resolution 512px WebP, anti-aliasing tajam)
+Modul pembuat sticker quotation chat (/qu) dengan desain autentik ala QuotLy Bot:
+- Bubble dark plum-indigo gradient halus (#2f273a -> #231d2c) khas QuotLy
+- Sudut membulat besar & halus (plush pill radius) dengan ekor melengkung sweeping di kiri bawah
+- Avatar bulat besar sejajar bagian bawah bubble (dengan gradient inisial jika tanpa foto profil)
+- Nama pengirim tebal (Roboto-Bold) dalam palet warna cerah khas QuotLy
+- Badge role & tag grup Telegram 2026:
+  * Owner (Creator): pill ungu transparan + teks ungu
+  * Admin: pill hijau transparan + teks hijau
+  * Member dengan tag: teks abu polos tanpa pill
+- Full Color Emoji (NotoColorEmoji.ttf) + fallback CJK (wqy-microhei) + 2x supersampling ke 512px WebP
 """
 
 import os
 import io
 import re
-import math
 import logging
 import subprocess
 from typing import Optional, List, Dict, Any, Tuple
@@ -23,16 +23,20 @@ from PIL import Image, ImageDraw, ImageFont
 
 logger = logging.getLogger("QuoteSticker")
 
-# Palet warna nama peer resmi Telegram (hex, rgb, avatar_top, avatar_bot)
-TELEGRAM_PEER_COLORS: List[Dict[str, Any]] = [
-    {"hex": "#ff5d6c", "rgb": (255, 93, 108),  "av_top": (255, 132, 94),  "av_bot": (212, 82, 70)},   # Red
-    {"hex": "#ffa952", "rgb": (255, 169, 82),  "av_top": (254, 187, 91),  "av_bot": (246, 129, 54)},  # Orange
-    {"hex": "#b688ff", "rgb": (182, 136, 255), "av_top": (182, 148, 249), "av_bot": (108, 97, 223)},  # Violet
-    {"hex": "#66d36e", "rgb": (102, 211, 110), "av_top": (154, 209, 103), "av_bot": (70, 186, 67)},   # Green
-    {"hex": "#4dd0e1", "rgb": (77, 208, 225),  "av_top": (83, 237, 214),  "av_bot": (40, 171, 236)},  # Cyan
-    {"hex": "#64b5f6", "rgb": (100, 181, 246), "av_top": (114, 213, 253), "av_bot": (42, 144, 241)},  # Blue
-    {"hex": "#f075a5", "rgb": (240, 117, 165), "av_top": (255, 138, 174), "av_bot": (214, 79, 134)},  # Pink
+# Palet warna nama pengirim cerah & punchy ala QuotLy
+QUOTLY_PEER_COLORS: List[Dict[str, Any]] = [
+    {"hex": "#f878c4", "rgb": (248, 120, 196), "av_top": (255, 138, 174), "av_bot": (214, 79, 134)},  # Pink
+    {"hex": "#ff9e5e", "rgb": (255, 158, 94),  "av_top": (254, 187, 91),  "av_bot": (246, 129, 54)},  # Orange
+    {"hex": "#c094ff", "rgb": (192, 148, 255), "av_top": (182, 148, 249), "av_bot": (108, 97, 223)},  # Violet
+    {"hex": "#72e082", "rgb": (114, 224, 130), "av_top": (154, 209, 103), "av_bot": (70, 186, 67)},   # Green
+    {"hex": "#3de0d0", "rgb": (61, 224, 208),  "av_top": (83, 237, 214),  "av_bot": (40, 171, 236)},  # Aqua/Teal
+    {"hex": "#6cb8ff", "rgb": (108, 184, 255), "av_top": (114, 213, 253), "av_bot": (42, 144, 241)},  # Sky Blue
+    {"hex": "#ff707f", "rgb": (255, 112, 127), "av_top": (255, 132, 94),  "av_bot": (212, 82, 70)},   # Coral Red
 ]
+
+# QuotLy signature dark plum-indigo gradient colors (sampled directly from QuotLy stickers)
+QUOTLY_BG_TOP = (49, 41, 61)     # #31293d
+QUOTLY_BG_BOT = (36, 30, 45)     # #241e2d
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -45,9 +49,8 @@ LATIN_REG_CANDIDATES = [
 ]
 
 LATIN_BOLD_CANDIDATES = [
-    "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Medium.ttf",
     "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Bold.ttf",
-    "/usr/share/fonts/truetype/roboto/Roboto-Medium.ttf",
+    "/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Medium.ttf",
     "/usr/share/fonts/truetype/roboto/Roboto-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -161,7 +164,6 @@ def _render_emoji_glyph(cluster: str, target_px: int) -> Optional[Image.Image]:
 
 
 def _split_rich_runs(text: str) -> List[Tuple[str, str]]:
-    """Memecah teks menjadi segmen (text, kind) dengan kind in ('latin', 'cjk', 'emoji')."""
     if not text:
         return []
     runs: List[Tuple[str, str]] = []
@@ -269,58 +271,67 @@ def _truncate_text(draw_ctx: ImageDraw.ImageDraw, text: str, font: ImageFont.Ima
     return "..."
 
 
-def _draw_telegram_bubble(
+def _draw_quotly_bubble(
     canvas: Image.Image,
     bx: int,
     by: int,
     bw: int,
     bh: int,
     radius: int,
-    bg_rgba: Tuple[int, int, int, int],
     with_tail: bool,
     scale: int,
 ):
     """
-    Menggambar bubble chat incoming asli Telegram dengan ekor melengkung halus (concave curve)
-    di sudut kiri bawah — identik dengan tampilan native Telegram Desktop / Android Dark Mode.
+    Menggambar bubble autentik khas QuotLy:
+    - Gradien dark plum-indigo halus (#31293d -> #241e2d)
+    - Sudut membulat besar (plush pill corners)
+    - Ekor melengkung sweeping lembut di sudut kiri bawah (identik dengan QuotLy)
     """
-    tail_w = 14 * scale
-    tail_h = 24 * scale
+    tail_w = 18 * scale
+    tail_h = 34 * scale
     full_w = bw + (tail_w if with_tail else 0)
     ox = tail_w if with_tail else 0
+    eff_r = min(radius, bh // 2, bw // 2)
+
+    # Subtle vertical QuotLy dark-plum gradient (#31293d -> #241e2d)
+    grad = Image.new("RGBA", (full_w, bh), (0, 0, 0, 0))
+    gdraw = ImageDraw.Draw(grad)
+    r1, g1, b1 = QUOTLY_BG_TOP
+    r2, g2, b2 = QUOTLY_BG_BOT
+    for y in range(bh):
+        t = y / float(max(1, bh - 1))
+        gdraw.line(
+            [(0, y), (full_w, y)],
+            fill=(
+                int(r1 + (r2 - r1) * t),
+                int(g1 + (g2 - g1) * t),
+                int(b1 + (b2 - b1) * t),
+                255,
+            ),
+        )
 
     mask = Image.new("L", (full_w, bh), 0)
     mdraw = ImageDraw.Draw(mask)
 
     if with_tail:
-        # Rounded rectangle dengan sudut kiri bawah tajam untuk menyatu dengan ekor
         mdraw.rounded_rectangle(
             (ox, 0, ox + bw - 1, bh - 1),
-            radius=radius,
+            radius=eff_r,
             corners=(True, True, True, False),
             fill=255,
         )
-        # Kotak dasar ekor di sisi kiri bawah, lalu potong kurva cekung elips agar melengkung seperti Telegram asli
+        # Sweeping concave QuotLy tail on bottom-left
         mdraw.rectangle((0, bh - tail_h, ox + 2, bh - 1), fill=255)
-        # Elips cekung di atas ekor (memahat bentuk lengkung khas ekor bubble Telegram)
-        cut_rx = tail_w
-        cut_ry = tail_h
-        mdraw.ellipse((-cut_rx, bh - 2 * cut_ry, cut_rx, bh - 2), fill=0)
-        # Sedikit penghalusan ujung ekor agar tidak tajam kotak
-        mdraw.rectangle((0, bh - 2 * scale, ox, bh - 1), fill=255)
-        # Potong tipis sudut luar bawah-kiri supaya ujung ekor bulat halus
-        mdraw.ellipse((-cut_rx, bh - 2 * cut_ry, cut_rx - 1, bh - 1), fill=0)
+        mdraw.ellipse((-tail_w, bh - 2 * tail_h, tail_w, bh - 1), fill=0)
     else:
-        mdraw.rounded_rectangle((ox, 0, ox + bw - 1, bh - 1), radius=radius, fill=255)
+        mdraw.rounded_rectangle((ox, 0, ox + bw - 1, bh - 1), radius=eff_r, fill=255)
 
-    fill_img = Image.new("RGBA", (full_w, bh), bg_rgba)
     bubble = Image.new("RGBA", (full_w, bh), (0, 0, 0, 0))
-    bubble.paste(fill_img, (0, 0), mask)
+    bubble.paste(grad, (0, 0), mask)
     canvas.alpha_composite(bubble, (bx - ox, by))
 
 
-def _make_telegram_initial_avatar(size: int, sender_name: str, peer: Dict[str, Any]) -> Image.Image:
-    """Avatar inisial bergaya gradien lingkaran asli Telegram."""
+def _make_initial_avatar(size: int, sender_name: str, peer: Dict[str, Any]) -> Image.Image:
     av = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(av)
     r1, g1, b1 = peer["av_top"]
@@ -379,43 +390,39 @@ def extract_media_image(media_bytes: Optional[bytes]) -> Optional[Image.Image]:
 
 def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
     """
-    Merender daftar pesan obrolan menjadi stiker WebP bergaya 100% native Telegram Dark Mode
-    (bubble #182533, ekor melengkung, Roboto + Color Emoji, reply bar, dan timestamp HH:MM).
+    Merender daftar pesan obrolan menjadi stiker WebP bergaya QuotLy Bot
+    (#31293d -> #241e2d dark plum gradient, plush rounded corners, sweeping tail,
+    bold vibrant names, Telegram 2026 Owner/Admin/Member badges, dan full Color Emoji).
     """
     if not messages:
         raise ValueError("messages list tidak boleh kosong")
 
     SCALE = 2
 
-    font_name = _get_font(26 * SCALE, bold=True)
+    font_name = _get_font(29 * SCALE, bold=True)
     font_title_badge = _get_font(19 * SCALE, bold=True)
     font_title_member = _get_font(19 * SCALE, bold=False)
-    font_text = _get_font(30 * SCALE, bold=False)
-    font_reply_name = _get_font(21 * SCALE, bold=True)
-    font_reply_text = _get_font(20 * SCALE, bold=False)
-    font_time = _get_font(19 * SCALE, bold=False)
+    font_text = _get_font(31 * SCALE, bold=False)
+    font_reply_name = _get_font(22 * SCALE, bold=True)
+    font_reply_text = _get_font(21 * SCALE, bold=False)
 
     # Telegram 2026 Group Title / Tag styles:
     # - owner:  translucent purple pill + vibrant purple text
     # - admin:  translucent green pill  + vibrant green text
-    # - member: plain muted gray text only (no pill background)
+    # - member: plain muted text only (no pill background)
     TITLE_STYLES = {
-        "owner":  {"pill": (172, 122, 255, 52), "fg": "#c292ff", "is_pill": True},
-        "admin":  {"pill": (76, 217, 100, 46),  "fg": "#5ad669", "is_pill": True},
-        "member": {"pill": None,                "fg": "#7c8fa2", "is_pill": False},
+        "owner":  {"pill": (176, 126, 255, 56), "fg": "#c89bff", "is_pill": True},
+        "admin":  {"pill": (76, 217, 100, 48),  "fg": "#5ce070", "is_pill": True},
+        "member": {"pill": None,                "fg": "#9188a0", "is_pill": False},
     }
 
-    pad_x = 20 * SCALE
-    pad_y = 14 * SCALE
-    avatar_size = 66 * SCALE
-    max_bubble_w = 430 * SCALE
+    pad_x = 28 * SCALE
+    pad_y = 20 * SCALE
+    avatar_size = 84 * SCALE
+    max_bubble_w = 450 * SCALE
     min_bubble_w = 210 * SCALE
-    line_h = 40 * SCALE
-
-    # Official Telegram Desktop Night Mode incoming message bubble palette
-    bubble_bg_rgba = (24, 37, 51, 255)   # #182533
-    text_color = "#f5f7fa"
-    time_color = "#6c7f93"
+    line_h = 42 * SCALE
+    text_color = "#f2f1f5"
 
     dummy_img = Image.new("RGBA", (1, 1))
     draw_d = ImageDraw.Draw(dummy_img)
@@ -426,14 +433,13 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
     for i, m in enumerate(messages):
         sender_name = (m.get("sender_name") or "Telegram User").strip()
         user_id = m.get("user_id", 0)
-        peer = TELEGRAM_PEER_COLORS[abs(user_id) % len(TELEGRAM_PEER_COLORS)]
+        peer = QUOTLY_PEER_COLORS[abs(user_id) % len(QUOTLY_PEER_COLORS)]
         name_color = peer["hex"]
         text = (m.get("text") or "").strip()
         reply_sender = m.get("reply_sender")
         reply_text = m.get("reply_text")
         reply_uid = m.get("reply_user_id")
-        reply_peer = TELEGRAM_PEER_COLORS[abs(reply_uid) % len(TELEGRAM_PEER_COLORS)] if reply_uid is not None else peer
-        time_str = (m.get("time_str") or "").strip()
+        reply_peer = QUOTLY_PEER_COLORS[abs(reply_uid) % len(QUOTLY_PEER_COLORS)] if reply_uid is not None else peer
 
         media_bytes = m.get("media_bytes")
         media_img = extract_media_image(media_bytes) if media_bytes else None
@@ -453,7 +459,7 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
         title_w, title_pill_w = 0, 0
         title_style = TITLE_STYLES.get(sender_role) if (show_name and sender_title) else None
         title_font = font_title_badge if (title_style and title_style["is_pill"]) else font_title_member
-        title_pad_x = 10 * SCALE if (title_style and title_style["is_pill"]) else 0
+        title_pad_x = 11 * SCALE if (title_style and title_style["is_pill"]) else 0
         title_gap = 22 * SCALE if title_style else 0
 
         if show_name:
@@ -461,8 +467,7 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
             nb = draw_d.textbbox((0, 0), "Ag", font=font_name)
             name_h = nb[3] - nb[1]
             if title_style and sender_title:
-                # Truncate very long custom titles gracefully
-                max_title_text_w = 170 * SCALE
+                max_title_text_w = 175 * SCALE
                 sender_title = _truncate_text(draw_d, sender_title, title_font, max_title_text_w)
                 title_w = _measure_rich_width(draw_d, sender_title, title_font)
                 title_pill_w = title_w + title_pad_x * 2
@@ -470,18 +475,15 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
         header_row_w = name_w + (title_gap + title_pill_w if title_style else 0)
 
         has_reply = bool(reply_sender and reply_text)
-        reply_h = 54 * SCALE if has_reply else 0
+        reply_h = 56 * SCALE if has_reply else 0
 
         media_w, media_h = 0, 0
         if media_img:
             mw, mh = media_img.size
-            fit_side = 230 * SCALE
+            fit_side = 240 * SCALE
             s_fit = min(fit_side / mw, fit_side / mh, 1.0)
             media_w = max(10, int(mw * s_fit))
             media_h = max(10, int(mh * s_fit))
-
-        time_w = int(round(draw_d.textlength(time_str, font=font_time))) if time_str else 0
-        time_pad = (time_w + 18 * SCALE) if time_str else 0
 
         lines: List[str] = []
         line_w_limit = max_bubble_w - pad_x * 2
@@ -514,13 +516,8 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
 
         line_widths = [_measure_rich_width(draw_d, l, font_text) for l in lines]
         max_line_w = max(line_widths) if line_widths else 0
-        last_line_w = line_widths[-1] if line_widths else 0
 
-        # Tentukan apakah timestamp bisa sejajar di kanan baris terakhir (gaya asli Telegram)
-        inline_time = bool(time_str and lines and (last_line_w + time_pad <= line_w_limit))
-        last_line_with_time_w = (last_line_w + time_pad) if inline_time else max_line_w
-
-        content_w = max(header_row_w, max_line_w, last_line_with_time_w, media_w, 120 * SCALE)
+        content_w = max(header_row_w, max_line_w, media_w, 120 * SCALE)
         if has_reply:
             r_est = max(
                 _measure_rich_width(draw_d, str(reply_sender), font_reply_name),
@@ -532,19 +529,17 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
 
         h_calc = pad_y
         if show_name:
-            h_calc += name_h + 9 * SCALE
+            h_calc += name_h + 12 * SCALE
         if has_reply:
-            h_calc += reply_h + 9 * SCALE
+            h_calc += reply_h + 10 * SCALE
         if media_img:
-            h_calc += media_h + (9 * SCALE if lines else 0)
+            h_calc += media_h + (10 * SCALE if lines else 0)
         if lines:
             h_calc += len(lines) * line_h
-        if time_str and not inline_time:
-            h_calc += 24 * SCALE
-        h_calc += pad_y
-        bubble_h = h_calc
+        h_calc += pad_y - 2 * SCALE
+        bubble_h = max(h_calc, avatar_size + 12 * SCALE)
 
-        msg_total_w = avatar_size + 16 * SCALE + bubble_w + 12 * SCALE
+        msg_total_w = avatar_size + 22 * SCALE + bubble_w + 10 * SCALE
         max_total_w = max(max_total_w, msg_total_w)
 
         computed_bubbles.append({
@@ -571,23 +566,20 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
             "bubble_h": bubble_h,
             "is_same": is_same,
             "is_last_in_group": is_last_in_group,
-            "time_str": time_str,
-            "time_w": time_w,
-            "inline_time": inline_time,
         })
 
-    total_canvas_h = 14 * SCALE
+    total_canvas_h = 10 * SCALE
     for cb in computed_bubbles:
-        gap = 6 * SCALE if cb["is_same"] else 14 * SCALE
+        gap = 8 * SCALE if cb["is_same"] else 16 * SCALE
         total_canvas_h += cb["bubble_h"] + gap
-    total_canvas_h += 14 * SCALE
+    total_canvas_h += 10 * SCALE
     total_canvas_w = max_total_w
 
     canvas = Image.new("RGBA", (total_canvas_w, total_canvas_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
 
-    cur_y = 14 * SCALE
-    radius = 18 * SCALE
+    cur_y = 10 * SCALE
+    radius = 34 * SCALE  # Signature plush QuotLy pill corner radius
 
     for cb in computed_bubbles:
         m = cb["msg"]
@@ -600,17 +592,16 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
         is_same = cb["is_same"]
         is_last = cb["is_last_in_group"]
 
-        bx = 4 * SCALE + avatar_size + 14 * SCALE
+        bx = 4 * SCALE + avatar_size + 18 * SCALE
         by = cur_y
 
-        # Bubble native Telegram + ekor melengkung halus
-        _draw_telegram_bubble(
+        # QuotLy signature dark-plum gradient bubble + sweeping tail
+        _draw_quotly_bubble(
             canvas, bx, by, bubble_w, bubble_h,
-            radius=radius, bg_rgba=bubble_bg_rgba,
-            with_tail=is_last, scale=SCALE,
+            radius=radius, with_tail=is_last, scale=SCALE,
         )
 
-        # Avatar bulat bersih (tanpa ring) sejajar bagian bawah bubble terakhir pengirim
+        # Big crisp circular avatar flush with bottom of sender's last bubble
         if is_last:
             av_x = 4 * SCALE
             av_y = by + bubble_h - avatar_size
@@ -629,7 +620,7 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
                     av_loaded = None
 
             if not av_loaded:
-                av_loaded = _make_telegram_initial_avatar(avatar_size, m.get("sender_name", "User"), peer)
+                av_loaded = _make_initial_avatar(avatar_size, m.get("sender_name", "User"), peer)
 
             mask = Image.new("L", (avatar_size, avatar_size), 0)
             ImageDraw.Draw(mask).ellipse((0, 0, avatar_size, avatar_size), fill=255)
@@ -644,7 +635,7 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
             t_name = _truncate_text(draw, m.get("sender_name", ""), font_name, avail_name_w)
             _draw_rich_text(canvas, draw, (bx + pad_x, inner_y), t_name, fill=name_color, font=font_name)
 
-            # Render Telegram 2026 Title / Tag (right-aligned on header row)
+            # Group Role Title / Tag (Owner purple pill, Admin green pill, Member plain muted text)
             if cb["title_style"] and cb["sender_title"]:
                 ts = cb["title_style"]
                 tf = cb["title_font"]
@@ -652,7 +643,7 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
                 t_text_h = max(1, t_bb[3] - t_bb[1])
                 right_edge = bx + bubble_w - pad_x
                 if ts["is_pill"]:
-                    pill_h = max(t_text_h + 10 * SCALE, cb["name_h"] + 4 * SCALE)
+                    pill_h = max(t_text_h + 10 * SCALE, cb["name_h"] + 2 * SCALE)
                     pill_x1 = right_edge - cb["title_pill_w"]
                     pill_y1 = inner_y + (cb["name_h"] - pill_h) // 2 + 2 * SCALE
                     pill_layer = Image.new("RGBA", (cb["title_pill_w"], pill_h), (0, 0, 0, 0))
@@ -667,12 +658,11 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
                     txt_y = pill_y1 + (pill_h - t_text_h) // 2 - t_bb[1]
                     _draw_rich_text(canvas, draw, (txt_x, txt_y), cb["sender_title"], fill=ts["fg"], font=tf)
                 else:
-                    # Regular member tag: plain muted text only (no pill)
                     txt_x = right_edge - cb["title_w"]
                     txt_y = inner_y + (cb["name_h"] - t_text_h) // 2 + 2 * SCALE - t_bb[1]
                     _draw_rich_text(canvas, draw, (txt_x, txt_y), cb["sender_title"], fill=ts["fg"], font=tf)
 
-            inner_y += cb["name_h"] + 9 * SCALE
+            inner_y += cb["name_h"] + 12 * SCALE
 
         if cb["has_reply"]:
             rx = bx + pad_x
@@ -681,7 +671,7 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
             rr, rg, rb = reply_peer["rgb"]
             rep_layer = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
             rdraw = ImageDraw.Draw(rep_layer)
-            rdraw.rounded_rectangle((0, 0, rw, rh), radius=8 * SCALE, fill=(rr, rg, rb, 34))
+            rdraw.rounded_rectangle((0, 0, rw, rh), radius=10 * SCALE, fill=(rr, rg, rb, 34))
             rdraw.rounded_rectangle((0, 0, 4 * SCALE, rh), radius=2 * SCALE, fill=(rr, rg, rb, 255))
             canvas.alpha_composite(rep_layer, (rx, inner_y))
 
@@ -689,29 +679,23 @@ def render_multi_quote_bubble(messages: List[Dict[str, Any]]) -> bytes:
             r_name = _truncate_text(draw, str(m.get("reply_sender", "")), font_reply_name, inner_w)
             r_text = _truncate_text(draw, str(m.get("reply_text", "")), font_reply_text, inner_w)
             _draw_rich_text(canvas, draw, (rx + 12 * SCALE, inner_y + 5 * SCALE), r_name, fill=reply_peer["hex"], font=font_reply_name)
-            _draw_rich_text(canvas, draw, (rx + 12 * SCALE, inner_y + 28 * SCALE), r_text, fill="#c9d6e4", font=font_reply_text)
-            inner_y += rh + 9 * SCALE
+            _draw_rich_text(canvas, draw, (rx + 12 * SCALE, inner_y + 29 * SCALE), r_text, fill="#d4cfe0", font=font_reply_text)
+            inner_y += rh + 10 * SCALE
 
         if cb["media_img"]:
             mw, mh = cb["media_w"], cb["media_h"]
             resized_media = cb["media_img"].resize((mw, mh), Image.Resampling.LANCZOS)
             alpha_ext = resized_media.getchannel("A").getextrema()
             if alpha_ext and alpha_ext[0] >= 250:
-                resized_media = _round_image_corners(resized_media, 10 * SCALE)
+                resized_media = _round_image_corners(resized_media, 14 * SCALE)
             canvas.alpha_composite(resized_media, (bx + pad_x, inner_y))
-            inner_y += mh + (9 * SCALE if cb["lines"] else 0)
+            inner_y += mh + (10 * SCALE if cb["lines"] else 0)
 
         for l in cb["lines"]:
             _draw_rich_text(canvas, draw, (bx + pad_x, inner_y), l, fill=text_color, font=font_text)
             inner_y += line_h
 
-        # Timestamp autentik Telegram di sudut kanan bawah
-        if cb["time_str"]:
-            tx = bx + bubble_w - pad_x - cb["time_w"] + 4 * SCALE
-            ty = by + bubble_h - pad_y - 20 * SCALE
-            draw.text((tx, ty), cb["time_str"], fill=time_color, font=font_time)
-
-        cur_y += bubble_h + (6 * SCALE if is_same else 14 * SCALE)
+        cur_y += bubble_h + (8 * SCALE if is_same else 16 * SCALE)
 
     # Downsample kanvas ke standar stiker Telegram (sisi terpanjang tepat 512px)
     max_d = max(total_canvas_w, total_canvas_h)

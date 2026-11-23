@@ -53,11 +53,11 @@ An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTPr
 ## Key Features
 
 ### 1. Quotation Bubble Generator (`/qu`)
-Converts Telegram chat messages into authentic native Telegram Night Mode (`#182533`) `.webp` stickers (Quotly-style):
+Converts Telegram chat messages into QuotLy-style `.webp` stickers (`#31293d → #241e2d` dark plum gradient, plush pill corners, and sweeping curved tail):
 - **Single & Multi-Message Quoting**: Quote single replies (`/qu`) or combine up to 10 sequential messages (`/qu 2`, `/qu 3`, etc.) with native sender grouping.
 - **Group Role Badges & Member Tags**: Automatically detects Telegram participant roles and custom titles (`rank`) in groups — renders **purple pill badges** for group Owners, **green pill badges** for Admins, and **plain muted text tags** for regular members.
-- **Authentic Native Layout**: Smooth concave Telegram speech-bubble tail, translucent peer-colored reply preview bars, rounded corners on embedded photos, and clean circular avatars (with gradient initial fallback).
-- **Full Color Emoji & Multilingual Typography**: Uses official **Roboto** typography with automatic **WenQuanYi Micro Hei** CJK fallback and **Noto Color Emoji** bitmap rendering (zero missing emoji boxes).
+- **Authentic QuotLy Layout**: Subtle dark-plum vertical gradient, generous rounded corners, sweeping bottom-left tail, translucent peer-colored reply preview bars, rounded corners on embedded photos, and prominent circular avatars (with gradient initial fallback).
+- **Full Color Emoji & Multilingual Typography**: Uses bold/regular **Roboto** typography with automatic **WenQuanYi Micro Hei** CJK fallback and **Noto Color Emoji** bitmap rendering (zero missing emoji boxes).
 - **Ultra-HD Supersampling**: Renders at 2x resolution and downscales cleanly to Telegram's 512px WebP sticker standard via Lanczos resampling.
 
 ### 2. Group Permission Firewall (`/perm`)
