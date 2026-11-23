@@ -53,13 +53,12 @@ An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTPr
 ## Key Features
 
 ### 1. Quotation Bubble Generator (`/qu`)
-Converts Telegram chat messages into stickers formatted as speech bubbles (similar to Quotly) sent directly as `.webp` stickers:
-- **Single & Multi-Message Quoting**: Quote single replies (`/qu`) or combine up to 10 sequential messages (`/qu 2`, `/qu 3`, etc.).
-- **Rich Media Support**: Accurately renders text, inline emojis, photos, and existing stickers inside the quotation bubble.
-- **Reply Previews**: Automatically embeds quote reply bars with sender names and original snippets.
-- **Avatar Extraction & Fallback**: Downloads user profile photos with rounded anti-aliased borders; generates initial-letter badges when user has no photo.
-- **Ultra-HD Supersampling**: Renders graphics at 2x resolution and downscales using high-quality Lanczos resampling.
-- **Multilingual Font Stack**: Integrated fallback typography (WenQuanYi Micro Hei) for Chinese, Japanese, Korean, Arabic, and emoji characters.
+Converts Telegram chat messages into authentic native Telegram Night Mode (`#182533`) `.webp` stickers (Quotly-style):
+- **Single & Multi-Message Quoting**: Quote single replies (`/qu`) or combine up to 10 sequential messages (`/qu 2`, `/qu 3`, etc.) with native sender grouping.
+- **Group Role Badges & Member Tags**: Automatically detects Telegram participant roles and custom titles (`rank`) in groups — renders **purple pill badges** for group Owners, **green pill badges** for Admins, and **plain muted text tags** for regular members.
+- **Authentic Native Layout**: Smooth concave Telegram speech-bubble tail, translucent peer-colored reply preview bars, rounded corners on embedded photos, and clean circular avatars (with gradient initial fallback).
+- **Full Color Emoji & Multilingual Typography**: Uses official **Roboto** typography with automatic **WenQuanYi Micro Hei** CJK fallback and **Noto Color Emoji** bitmap rendering (zero missing emoji boxes).
+- **Ultra-HD Supersampling**: Renders at 2x resolution and downscales cleanly to Telegram's 512px WebP sticker standard via Lanczos resampling.
 
 ### 2. Group Permission Firewall (`/perm`)
 Granular permission system for bot owners and super users to control which bot capabilities are accessible per group chat:
@@ -91,31 +90,29 @@ Send any supported media URL into the chat, and the bot automatically resolves, 
 
 ### 4. Music & Audio Suite (`/msc`)
 - **Interactive Multi-Platform Search**: Search by song name or lyrics (`/msc <title>`); switch between YouTube, Spotify, and SoundCloud sources via inline buttons.
-- **Direct Track Downloader**: Paste Spotify track URLs, YouTube music links, or SoundCloud links (`/msc <link>`) for 320kbps MP3 audio downloads.
+- **16-Connection Aria2 Accelerated Downloads**: Paste Spotify track URLs, YouTube music links, or SoundCloud links (`/msc <link>`) for parallel 16-connection `aria2c` downloads — FLAC lossless audio for YouTube and 320kbps / original-stream MP3 for Spotify & SoundCloud.
 - **Shazam Song Recognition**: Reply to any voice note, audio file, or video clip with `/msc` or `/shazam` to identify the title, artist, album, and release date.
-- **ID3 Metadata**: Automatically embeds artist names, track titles, album info, and original album artwork into the Telegram audio document.
+- **Full ID3 & Telegram Cover Art**: Automatically embeds high-res cover artwork, artist names, track titles, and exact probed durations (`ffprobe`) alongside guaranteed `<200KB` JPEG thumbnails for Telegram's audio player.
 
 ### 5. Motorsport Hub (F1 & MotoGP)
-- **Central Racing Hub (`/racing`)**: Interactive dashboard with buttons to navigate between Formula 1 and MotoGP.
+- **Central Racing Hub (`/racing`)**: Interactive dashboard with inline buttons to switch between Formula 1 and MotoGP sessions instantly.
 - **Formula 1 (`/f1`)**:
   - Live World Championship Driver and Constructor standings.
-  - Season calendar with real-time countdown to Free Practice, Qualifying, Sprint, and Grand Prix.
-  - Race, Sprint, and Qualifying results with fastest lap indicators.
-  - Visual telemetry graphics generated with official F1 typography (`Formula1-Bold`, `Formula1-Wide`), driver headshots, and constructor color accents.
+  - Race, Sprint, Qualifying, and Free Practice classifications with complete vector country flags and constructor color accents.
+  - Broadcast-grade telemetry cards generated with official F1 typography (`Formula1-Bold`, `Formula1-Wide`), driver cutouts with dark legibility scrims, and right-aligned timing columns.
 - **MotoGP (`/motogp`)**:
-  - World Championship Rider standings and manufacturer points.
-  - Grand Prix and Sprint race classifications.
-  - Visual cards with manufacturer branding (Ducati, Yamaha, Honda, Aprilia, KTM, VR46, Trackhouse) and rider portraits.
+  - World Championship Rider standings, Grand Prix Race, Sprint, Qualifying, and Free Practice lap times.
+  - Visual broadcast cards with manufacturer branding (Ducati, Yamaha, Honda, Aprilia, KTM, VR46, Trackhouse), event country flags, and rider cutouts.
 
-### 6. Artificial Intelligence & Vision
-- **Google Gemini 3.5 Engine**: Powered by `gemini-3.5-flash-lite` with automatic 3.x fallback (`gemini-3.1-flash-lite` → `gemini-3.5-flash` → `gemini-3-flash-preview`), stale keep-alive socket auto-retry, and resilient backoff.
+### 6. Artificial Intelligence, Voice & Image Generation
+- **Google Gemini 3.x Engine**: Powered by `gemini-3.5-flash-lite` with automatic 3.x fallback (`gemini-3.1-flash-lite` → `gemini-3.5-flash` → `gemini-3-flash-preview`), stale keep-alive socket auto-retry, and resilient backoff.
 - **Live Group & Chat Helper (`admins/chat_memory.py`)**: Per-chat isolated SQLite WAL message archive (`chat_memory.db`, up to 5,000 messages per chat) lets `/aigm` summarize recent discussions, locate past messages/media by keyword or sender, read replied messages, and return clickable Telegram supergroup jump links.
 - **Rich Telegram HTML Output**: Automatically converts Gemini output into clean Telegram HTML with headings, bold/italic/underline/strikethrough/spoilers, syntax-highlighted fenced code blocks, aligned monospace tables, short & expandable blockquotes, clickable links, and preserved numbered lists.
 - **Multi-Key API Pool**: Automatic API key rotation across multiple configured Gemini tokens to mitigate quota exhaustion.
-- **Multimodal Vision (`/aigv` & `/aigm`)**: Reply to any image, video, sticker, or document for visual analysis.
-- **AI Image Generation (`/draw <prompt>`)**: High-speed text-to-image synthesis.
-- **Conversational Tone (`/setstyle <style>`)**: Customize the bot's persona (casual, sarcastic, formal, technical, etc.).
-- **Diagnostics (`/statusai`)**: View latency, active model, and quota health across all configured API keys.
+- **AI Voice Notes (`/aigv`)**: Generates natural spoken replies via **Gemini 3.8 Flash TTS** (`gemini-3.8-flash-tts` → `gemini-3.8-flash-lite-tts` → `gemini-3.1-flash-tts-preview`) encoded to native Telegram Opus `.ogg` voice notes with persona-matched voices (female voice for Alya personas, male voice for Gavin/male personas) and `edge-tts` fallback.
+- **AI Image Generation (`/draw <prompt>`)**: Watermark-free `1024×1024` generation via **FLUX.1-schnell / FLUX.1-merged** (with multi-Space + Pollinations fallback), automatic non-English/Indonesian prompt translation & enhancement, delivered as crisp JPEG Telegram photos.
+- **Conversational Tone (`/setstyle <style>`)**: Customize the bot's persona (Alya/Gavin, casual, sarcastic, formal, technical, etc.).
+- **Diagnostics (`/statusai`)**: View active persona and AI health.
 
 ### 7. Group Moderation & AI Join Verification Gate
 - **AI Verification Gate (`/verify on|off`)**:
@@ -132,6 +129,7 @@ Send any supported media URL into the chat, and the bot automatically resolves, 
   - Full support for multi-media albums (`grouped_id`) saved to server disk.
 - **Welcome Greetings (`/welcome`, `/setwelcome`)**:
   - Customizable member greetings with dynamic template placeholders: `{first}`, `{last}`, `{fullname}`, `{username}`, `{mention}`, `{chatname}`, `{id}`.
+- **Multi-Bot Group Safety**: All command handlers strictly bind to `BOT_USERNAME` (`@YourBot`), automatically ignoring commands directed at other bots (`/cmd@OtherBot`) in shared groups.
 - **Moderation Actions**: `/ban`, `/unban`, `/mute`, `/unmute`, `/kick`, and user identity card `/info`.
 
 ### 8. Cloud Storage Mirroring (`/mirror`)
@@ -478,7 +476,7 @@ If you prefer setting up the bot manually:
 1. **Install System Dependencies**:
    ```bash
    # Ubuntu/Debian
-   sudo apt-get update && sudo apt-get install -y python3 python3-pip python3-venv ffmpeg aria2 git tmux procps fonts-wqy-microhei
+   sudo apt-get update && sudo apt-get install -y python3 python3-pip python3-venv ffmpeg aria2 git tmux procps fonts-wqy-microhei fonts-roboto-unhinted fonts-noto-color-emoji
    ```
 
 2. **Create Virtual Environment**:
@@ -525,17 +523,19 @@ BOT_ID=123456789
 
 # ==========================================
 # Owner Configuration
-# ID numerik akun Telegram pemilik bot
+# ID numerik akun Telegram pemilik bot (utama & opsional owner kedua)
 # ==========================================
 OWNER_ID=1234567890
+SECOND_OWNER_ID=
 
 # ==========================================
-# AI Service Keys (Google Gemini)
+# AI Service Keys (Google Gemini & Optional HuggingFace)
 # Dapatkan dari https://aistudio.google.com/app/apikey
 # Pisahkan dengan koma untuk multi-key pool rotation
 # ==========================================
 GEMINI_KEYS=AIzaSyA...,AIzaSyB...
 MODEL_NAME=gemini-3.5-flash-lite
+HF_TOKEN=
 
 # ==========================================
 # Cloud Mirror (Gofile.io & Pixeldrain) - Opsional

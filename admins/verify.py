@@ -370,21 +370,24 @@ async def handle_verify_deeplink(event, payload, app, load_db, save_db, DB_VERIF
 
 def register_verify(app, load_db, save_db, is_user_admin, OWNER_ID,
                      GEMINI_KEYS, MODEL_NAME,
-                     DB_VERIFY_SETTINGS, DB_VERIFY_PENDING, DB_WELCOME):
+                     DB_VERIFY_SETTINGS, DB_VERIFY_PENDING, DB_WELCOME, bot_username=None):
+    _bot_user = (bot_username or os.getenv("BOT_USERNAME", "Plendes_bot") or "Plendes_bot").lstrip("@").strip() or "Plendes_bot"
+    _bm = rf"(?:@{re.escape(_bot_user)})?"
+    _owner_set = set(OWNER_ID) if isinstance(OWNER_ID, (set, list, tuple)) else ({OWNER_ID} if OWNER_ID else set())
 
     # ---------------- ADMIN TOGGLE (di grup) ----------------
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]verify(?:@\w+)?(?:\s+(on|off))?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]verify{_bm}(?:\s+(on|off))?\s*$", re.I)))
     async def cmd_verify_toggle(event):
         if not event.is_group:
             return
-        arg = event.pattern_match.group(1)
+        arg = (event.pattern_match.group(1) or "").lower() or None
         if not arg:
             db = load_db(DB_VERIFY_SETTINGS)
             enabled = db.get(str(event.chat_id), {}).get("enabled", False)
             return await event.reply(f"ℹ️ AI Verification saat ini: **{'AKTIF' if enabled else 'MATI'}**", parse_mode="md")
 
-        if event.sender_id != OWNER_ID and not await is_user_admin(app, event.chat_id, event.sender_id):
+        if event.sender_id not in _owner_set and not await is_user_admin(app, event.chat_id, event.sender_id):
             return await event.reply("⛔ Cuma admin yang bisa ubah setingan ini.")
 
         db = load_db(DB_VERIFY_SETTINGS)

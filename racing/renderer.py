@@ -52,18 +52,54 @@ MOTOGP_TEAM_COLORS: Dict[str, str] = {
     "trackhouse": "#0047AB",
 }
 
+F1_DRIVER_NATIONALITY: Dict[str, str] = {
+    "verstappen": "NED", "ver": "NED",
+    "norris": "GBR", "nor": "GBR",
+    "piastri": "AUS", "pia": "AUS",
+    "leclerc": "MON", "lec": "MON",
+    "hamilton": "GBR", "ham": "GBR",
+    "russell": "GBR", "rus": "GBR",
+    "antonelli": "ITA", "ant": "ITA",
+    "sainz": "ESP", "sai": "ESP",
+    "alonso": "ESP", "alo": "ESP",
+    "stroll": "CAN", "str": "CAN",
+    "gasly": "FRA", "gas": "FRA",
+    "colapinto": "ARG", "col": "ARG",
+    "doohan": "AUS", "doo": "AUS",
+    "ocon": "FRA", "oco": "FRA",
+    "bearman": "GBR", "bea": "GBR",
+    "albon": "THA", "alb": "THA",
+    "tsunoda": "JPN", "tsu": "JPN",
+    "lawson": "NZL", "law": "NZL",
+    "hadjar": "FRA", "had": "FRA",
+    "lindblad": "GBR", "lin": "GBR",
+    "hulkenberg": "GER", "hul": "GER",
+    "bortoleto": "BRA", "bor": "BRA",
+    "bottas": "FIN", "bot": "FIN",
+    "perez": "MEX", "per": "MEX",
+    "zhou": "CHN", "zho": "CHN",
+    "magnussen": "DEN", "mag": "DEN",
+    "ricciardo": "AUS", "ric": "AUS",
+}
+
 NAT_TO_ISO: Dict[str, str] = {
     "british": "GBR", "italian": "ITA", "spanish": "ESP", "dutch": "NED",
     "monegasque": "MON", "french": "FRA", "german": "GER", "australian": "AUS",
     "japanese": "JPN", "mexican": "MEX", "canadian": "CAN", "new zealander": "NZL",
     "danish": "DEN", "finnish": "FIN", "thai": "THA", "chinese": "CHN",
-    "american": "USA", "argentinian": "ARG", "brazilian": "BRA", "austrian": "AUT",
-    "swiss": "SUI", "indonesian": "INA", "malaysian": "MAS", "portuguese": "POR",
-    "south african": "RSA", "qatari": "QAT", "san marino": "SMR",
-    "es": "ESP", "it": "ITA", "fr": "FRA", "de": "GER", "gb": "GBR",
-    "au": "AUS", "jp": "JPN", "us": "USA", "nl": "NED", "mc": "MON",
+    "american": "USA", "argentinian": "ARG", "argentine": "ARG", "brazilian": "BRA",
+    "austrian": "AUT", "swiss": "SUI", "indonesian": "INA", "malaysian": "MAS",
+    "portuguese": "POR", "south african": "RSA", "qatari": "QAT", "san marino": "SMR",
+    "sammarinese": "SMR", "belgian": "BEL", "hungarian": "HUN", "czech": "CZE",
+    "colombian": "COL", "saudi": "SAU", "bahraini": "BHR", "emirati": "UAE",
+    "singaporean": "SGP", "azerbaijani": "AZE",
+    "es": "ESP", "it": "ITA", "fr": "FRA", "de": "GER", "gb": "GBR", "uk": "GBR",
+    "au": "AUS", "nz": "NZL", "jp": "JPN", "us": "USA", "nl": "NED", "mc": "MON",
     "th": "THA", "sm": "SMR", "za": "RSA", "pt": "POR", "my": "MAS",
-    "id": "INA", "qa": "QAT", "at": "AUT", "br": "BRA", "ar": "ARG"
+    "id": "INA", "qa": "QAT", "at": "AUT", "br": "BRA", "ar": "ARG",
+    "ca": "CAN", "mx": "MEX", "fi": "FIN", "dk": "DEN", "cn": "CHN",
+    "ch": "SUI", "be": "BEL", "hu": "HUN", "cz": "CZE", "co": "COL",
+    "ae": "UAE", "sa": "SAU", "bh": "BHR", "sg": "SGP", "az": "AZE",
 }
 
 MOTOGP_RIDERS_INFO: Dict[str, Dict[str, Any]] = {
@@ -130,9 +166,20 @@ def _get_motogp_team_color(team_name: str) -> str:
     return "#FF1801"
 
 
+def _draw_mini_union_jack(draw: ImageDraw.ImageDraw, x: int, y: int, w: float, h: float):
+    draw.rectangle([(x, y), (x + w, y + h)], fill="#012169")
+    draw.line([(x, y), (x + w, y + h)], fill="#FFFFFF", width=1)
+    draw.line([(x, y + h), (x + w, y)], fill="#FFFFFF", width=1)
+    draw.rectangle([(x + w * 0.38, y), (x + w * 0.62, y + h)], fill="#FFFFFF")
+    draw.rectangle([(x, y + h * 0.35), (x + w, y + h * 0.65)], fill="#FFFFFF")
+    draw.rectangle([(x + w * 0.44, y), (x + w * 0.56, y + h)], fill="#C8102E")
+    draw.rectangle([(x, y + h * 0.42), (x + w, y + h * 0.58)], fill="#C8102E")
+
+
 def draw_country_flag(draw: ImageDraw.ImageDraw, x: int, y: int, code: str, w: int = 28, h: int = 18):
     """Menggambar bendera negara miniatur dengan presisi geometris."""
-    code = (code or "MGP").upper()
+    raw = (code or "MGP").strip()
+    code = NAT_TO_ISO.get(raw.lower(), raw.upper())
     draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#101010", outline="#252F3E", width=1)
 
     if code == "ITA":
@@ -145,11 +192,45 @@ def draw_country_flag(draw: ImageDraw.ImageDraw, x: int, y: int, code: str, w: i
         draw.rectangle([(x, y), (x + sw, y + h - 1)], fill="#002654")
         draw.rectangle([(x + sw, y), (x + sw * 2, y + h - 1)], fill="#FFFFFF")
         draw.rectangle([(x + sw * 2, y), (x + w - 1, y + h - 1)], fill="#ED2939")
+    elif code == "BEL":
+        sw = w / 3.0
+        draw.rectangle([(x, y), (x + sw, y + h - 1)], fill="#000000")
+        draw.rectangle([(x + sw, y), (x + sw * 2, y + h - 1)], fill="#FDDA24")
+        draw.rectangle([(x + sw * 2, y), (x + w - 1, y + h - 1)], fill="#EF3340")
+    elif code == "MEX":
+        sw = w / 3.0
+        draw.rectangle([(x, y), (x + sw, y + h - 1)], fill="#006847")
+        draw.rectangle([(x + sw, y), (x + sw * 2, y + h - 1)], fill="#FFFFFF")
+        draw.rectangle([(x + sw * 2, y), (x + w - 1, y + h - 1)], fill="#CE1126")
+        draw.ellipse([(x + w * 0.44, y + h * 0.38), (x + w * 0.56, y + h * 0.62)], fill="#8B5A2B")
+    elif code == "CAN":
+        draw.rectangle([(x, y), (x + w * 0.26, y + h - 1)], fill="#D80621")
+        draw.rectangle([(x + w * 0.26, y), (x + w * 0.74, y + h - 1)], fill="#FFFFFF")
+        draw.rectangle([(x + w * 0.74, y), (x + w - 1, y + h - 1)], fill="#D80621")
+        draw.polygon([
+            (x + w * 0.50, y + h * 0.22),
+            (x + w * 0.62, y + h * 0.54),
+            (x + w * 0.54, y + h * 0.58),
+            (x + w * 0.54, y + h * 0.76),
+            (x + w * 0.46, y + h * 0.76),
+            (x + w * 0.46, y + h * 0.58),
+            (x + w * 0.38, y + h * 0.54),
+        ], fill="#D80621")
     elif code == "NED":
         sh = h / 3.0
         draw.rectangle([(x, y), (x + w - 1, y + sh)], fill="#AE1C28")
         draw.rectangle([(x, y + sh), (x + w - 1, y + sh * 2)], fill="#FFFFFF")
         draw.rectangle([(x, y + sh * 2), (x + w - 1, y + h - 1)], fill="#21468B")
+    elif code == "AUT":
+        sh = h / 3.0
+        draw.rectangle([(x, y), (x + w - 1, y + sh)], fill="#ED2939")
+        draw.rectangle([(x, y + sh), (x + w - 1, y + sh * 2)], fill="#FFFFFF")
+        draw.rectangle([(x, y + sh * 2), (x + w - 1, y + h - 1)], fill="#ED2939")
+    elif code == "HUN":
+        sh = h / 3.0
+        draw.rectangle([(x, y), (x + w - 1, y + sh)], fill="#CE2939")
+        draw.rectangle([(x, y + sh), (x + w - 1, y + sh * 2)], fill="#FFFFFF")
+        draw.rectangle([(x, y + sh * 2), (x + w - 1, y + h - 1)], fill="#477050")
     elif code == "GER":
         sh = h / 3.0
         draw.rectangle([(x, y), (x + w - 1, y + sh)], fill="#000000")
@@ -159,14 +240,59 @@ def draw_country_flag(draw: ImageDraw.ImageDraw, x: int, y: int, code: str, w: i
         draw.rectangle([(x, y), (x + w - 1, y + h * 0.25)], fill="#AA151B")
         draw.rectangle([(x, y + h * 0.25), (x + w - 1, y + h * 0.75)], fill="#F1BF00")
         draw.rectangle([(x, y + h * 0.75), (x + w - 1, y + h - 1)], fill="#AA151B")
+    elif code == "COL":
+        draw.rectangle([(x, y), (x + w - 1, y + h * 0.5)], fill="#FCD116")
+        draw.rectangle([(x, y + h * 0.5), (x + w - 1, y + h * 0.75)], fill="#003893")
+        draw.rectangle([(x, y + h * 0.75), (x + w - 1, y + h - 1)], fill="#CE1126")
     elif code in ["MON", "INA"]:
         draw.rectangle([(x, y), (x + w - 1, y + h * 0.5)], fill="#CE1126")
         draw.rectangle([(x, y + h * 0.5), (x + w - 1, y + h - 1)], fill="#FFFFFF")
+    elif code == "SGP":
+        draw.rectangle([(x, y), (x + w - 1, y + h * 0.5)], fill="#EF3340")
+        draw.rectangle([(x, y + h * 0.5), (x + w - 1, y + h - 1)], fill="#FFFFFF")
+        draw.ellipse([(x + 3, y + 2), (x + 8, y + 7)], fill="#FFFFFF")
     elif code == "JPN":
         draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#FFFFFF")
         r = min(w, h) * 0.28
         draw.ellipse([(x + w/2 - r, y + h/2 - r), (x + w/2 + r, y + h/2 + r)], fill="#BC002D")
-    elif code in ["GBR", "AUS", "NZL"]:
+    elif code == "CHN":
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#DE2910")
+        draw.ellipse([(x + 3, y + 3), (x + 8, y + 8)], fill="#FFDE00")
+    elif code == "SUI":
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#D52B1E")
+        draw.rectangle([(x + w * 0.42, y + h * 0.22), (x + w * 0.58, y + h * 0.78)], fill="#FFFFFF")
+        draw.rectangle([(x + w * 0.28, y + h * 0.40), (x + w * 0.72, y + h * 0.60)], fill="#FFFFFF")
+    elif code == "FIN":
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#FFFFFF")
+        draw.rectangle([(x + w * 0.28, y), (x + w * 0.44, y + h - 1)], fill="#003580")
+        draw.rectangle([(x, y + h * 0.38), (x + w - 1, y + h * 0.62)], fill="#003580")
+    elif code == "DEN":
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#C8102E")
+        draw.rectangle([(x + w * 0.28, y), (x + w * 0.40, y + h - 1)], fill="#FFFFFF")
+        draw.rectangle([(x, y + h * 0.42), (x + w - 1, y + h * 0.58)], fill="#FFFFFF")
+    elif code == "CZE":
+        draw.rectangle([(x, y), (x + w - 1, y + h * 0.5)], fill="#FFFFFF")
+        draw.rectangle([(x, y + h * 0.5), (x + w - 1, y + h - 1)], fill="#D7141A")
+        draw.polygon([(x, y), (x + w * 0.48, y + h * 0.5), (x, y + h - 1)], fill="#11457E")
+    elif code == "USA":
+        stripes = 7
+        sh = h / float(stripes)
+        for i in range(stripes):
+            col = "#B22234" if i % 2 == 0 else "#FFFFFF"
+            draw.rectangle([(x, y + i * sh), (x + w - 1, y + (i + 1) * sh)], fill=col)
+        draw.rectangle([(x, y), (x + w * 0.45, y + h * 0.55)], fill="#3C3B6E")
+        for sx in (0.12, 0.24, 0.36):
+            for sy in (0.16, 0.38):
+                draw.point((x + w * sx, y + h * sy), fill="#FFFFFF")
+    elif code == "MAS":
+        stripes = 7
+        sh = h / float(stripes)
+        for i in range(stripes):
+            col = "#CC0001" if i % 2 == 0 else "#FFFFFF"
+            draw.rectangle([(x, y + i * sh), (x + w - 1, y + (i + 1) * sh)], fill=col)
+        draw.rectangle([(x, y), (x + w * 0.48, y + h * 0.56)], fill="#010066")
+        draw.ellipse([(x + 3, y + 2), (x + 8, y + 7)], fill="#FFCC00")
+    elif code == "GBR":
         draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#012169")
         draw.line([(x, y), (x + w - 1, y + h - 1)], fill="#FFFFFF", width=2)
         draw.line([(x, y + h - 1), (x + w - 1, y)], fill="#FFFFFF", width=2)
@@ -174,6 +300,21 @@ def draw_country_flag(draw: ImageDraw.ImageDraw, x: int, y: int, code: str, w: i
         draw.rectangle([(x, y + h * 0.38), (x + w - 1, y + h * 0.62)], fill="#FFFFFF")
         draw.rectangle([(x + w * 0.44, y), (x + w * 0.56, y + h - 1)], fill="#C8102E")
         draw.rectangle([(x, y + h * 0.42), (x + w - 1, y + h * 0.58)], fill="#C8102E")
+    elif code == "AUS":
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#00008B")
+        _draw_mini_union_jack(draw, x, y, w * 0.5, h * 0.5)
+        # Commonwealth star + Southern Cross (white)
+        for sx, sy, r in [(0.25, 0.75, 2), (0.75, 0.25, 1.3), (0.85, 0.48, 1.3), (0.75, 0.78, 1.3), (0.64, 0.50, 1.3)]:
+            cx, cy = x + w * sx, y + h * sy
+            draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], fill="#FFFFFF")
+    elif code == "NZL":
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#00247D")
+        _draw_mini_union_jack(draw, x, y, w * 0.5, h * 0.5)
+        # 4 red-centered white-edged stars
+        for sx, sy in [(0.75, 0.24), (0.86, 0.46), (0.75, 0.78), (0.65, 0.48)]:
+            cx, cy = x + w * sx, y + h * sy
+            draw.ellipse([(cx - 1.8, cy - 1.8), (cx + 1.8, cy + 1.8)], fill="#FFFFFF")
+            draw.ellipse([(cx - 1.0, cy - 1.0), (cx + 1.0, cy + 1.0)], fill="#CC142B")
     elif code in ("RSA", "ZAF"):
         draw.rectangle([(x, y), (x + w - 1, y + h/2)], fill="#E03C31")
         draw.rectangle([(x, y + h/2), (x + w - 1, y + h - 1)], fill="#001489")
@@ -191,7 +332,7 @@ def draw_country_flag(draw: ImageDraw.ImageDraw, x: int, y: int, code: str, w: i
     elif code in ("SMR", "SM"):
         draw.rectangle([(x, y), (x + w - 1, y + h * 0.5)], fill="#FFFFFF")
         draw.rectangle([(x, y + h * 0.5), (x + w - 1, y + h - 1)], fill="#5EB6E4")
-    elif code == "POR":
+    elif code in ("POR", "PT"):
         draw.rectangle([(x, y), (x + w * 0.4, y + h - 1)], fill="#046A38")
         draw.rectangle([(x + w * 0.4, y), (x + w - 1, y + h - 1)], fill="#DA291C")
         draw.ellipse([(x + w * 0.3, y + h * 0.3), (x + w * 0.5, y + h * 0.7)], fill="#FFD700")
@@ -205,10 +346,31 @@ def draw_country_flag(draw: ImageDraw.ImageDraw, x: int, y: int, code: str, w: i
         draw.rectangle([(x, y + sh), (x + w - 1, y + sh * 2)], fill="#FFFFFF")
         draw.rectangle([(x, y + sh * 2), (x + w - 1, y + h - 1)], fill="#74ACDF")
         draw.ellipse([(x + w * 0.40, y + h * 0.38), (x + w * 0.60, y + h * 0.62)], fill="#F6B40E")
+    elif code in ("QAT", "BHR"):
+        main_col = "#8D1B3D" if code == "QAT" else "#CE1126"
+        draw.rectangle([(x, y), (x + w * 0.30, y + h - 1)], fill="#FFFFFF")
+        draw.rectangle([(x + w * 0.30, y), (x + w - 1, y + h - 1)], fill=main_col)
+    elif code == "SAU":
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#006C35")
+        draw.rectangle([(x + w * 0.22, y + h * 0.42), (x + w * 0.78, y + h * 0.58)], fill="#FFFFFF")
+    elif code == "UAE":
+        sh = h / 3.0
+        draw.rectangle([(x + w * 0.28, y), (x + w - 1, y + sh)], fill="#00732F")
+        draw.rectangle([(x + w * 0.28, y + sh), (x + w - 1, y + sh * 2)], fill="#FFFFFF")
+        draw.rectangle([(x + w * 0.28, y + sh * 2), (x + w - 1, y + h - 1)], fill="#000000")
+        draw.rectangle([(x, y), (x + w * 0.28, y + h - 1)], fill="#FF0000")
+    elif code == "AZE":
+        sh = h / 3.0
+        draw.rectangle([(x, y), (x + w - 1, y + sh)], fill="#00B5E2")
+        draw.rectangle([(x, y + sh), (x + w - 1, y + sh * 2)], fill="#EF3340")
+        draw.rectangle([(x, y + sh * 2), (x + w - 1, y + h - 1)], fill="#509E2F")
     else:
-        # Fallback pill
-        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#1E2634")
-        draw.text((x + 3, y + 3), code[:3], fill="#CBD5E1", font=_get_font(F1_BOLD, 9))
+        # Fallback pill (centered text)
+        draw.rectangle([(x, y), (x + w - 1, y + h - 1)], fill="#1E2634", outline="#334155", width=1)
+        f_fb = _get_font(F1_BOLD, 9)
+        txt = code[:3]
+        tw = draw.textlength(txt, font=f_fb)
+        draw.text((x + (w - tw) / 2, y + (h - 10) / 2), txt, fill="#CBD5E1", font=f_fb)
 
 
 def draw_manufacturer_mark(draw: ImageDraw.ImageDraw, img: Image.Image, cx: int, cy: int, mfg: str):
@@ -227,7 +389,7 @@ def draw_manufacturer_mark(draw: ImageDraw.ImageDraw, img: Image.Image, cx: int,
     if os.path.exists(logo_path):
         try:
             m_img = Image.open(logo_path).convert("RGBA")
-            max_w, max_h = 32, 22
+            max_w, max_h = 46, 22
             scale = min(max_w / m_img.width, max_h / m_img.height, 1.0)
             target_w = max(1, int(m_img.width * scale))
             target_h = max(1, int(m_img.height * scale))
@@ -366,8 +528,9 @@ def render_f1_broadcast(data: Dict[str, Any], output_path: str) -> str:
     draw.text((50, hdr_y1 + 5), "POSITION", fill="#111111", font=font_th)
     draw.text((150, hdr_y1 + 5), name_col_header, fill="#111111", font=font_th)
     if not is_constructor:
-        draw.text((380, hdr_y1 + 5), "TEAM", fill="#111111", font=font_th)
-    draw.text((680, hdr_y1 + 5), metric_header, fill="#111111", font=font_th)
+        draw.text((390, hdr_y1 + 5), "TEAM", fill="#111111", font=font_th)
+    mh_w = draw.textlength(metric_header, font=font_th)
+    draw.text((tbl_x2 - 18 - mh_w, hdr_y1 + 5), metric_header, fill="#111111", font=font_th)
 
     # 4. Rows (Top 10)
     items = data.get("items", [])
@@ -376,6 +539,9 @@ def render_f1_broadcast(data: Dict[str, Any], output_path: str) -> str:
 
     leader_item = items[0] if items else None
     leader_team_color = "#00D2BE"
+
+    tyre_colors = {"S": "#E10600", "M": "#FFD12E", "H": "#FFFFFF", "I": "#39B54A", "W": "#00AEEF"}
+    has_any_tyre = any(item.get("tyre") for item in items[:10]) and not is_standings
 
     for idx, item in enumerate(items[:10]):
         ry1 = start_y + (idx * row_height)
@@ -395,7 +561,16 @@ def render_f1_broadcast(data: Dict[str, Any], output_path: str) -> str:
             metric_str = str(metric_val)
 
         nat_raw = (item.get("nationality") or "").lower().strip()
-        country_code = NAT_TO_ISO.get(nat_raw, (item.get("code") or "F1")[:3].upper())
+        if nat_raw and nat_raw in NAT_TO_ISO:
+            country_code = NAT_TO_ISO[nat_raw]
+        elif not is_constructor and (last_name.lower().strip() in F1_DRIVER_NATIONALITY):
+            country_code = F1_DRIVER_NATIONALITY[last_name.lower().strip()]
+        elif not is_constructor and ((item.get("code") or "").lower().strip() in F1_DRIVER_NATIONALITY):
+            country_code = F1_DRIVER_NATIONALITY[(item.get("code") or "").lower().strip()]
+        else:
+            country_code = NAT_TO_ISO.get(nat_raw, (item.get("code") or "F1")[:3].upper())
+        tyre_code = str(item.get("tyre") or "").strip().upper()[:1]
+        metric_right_x = tbl_x2 - (44 if has_any_tyre else 18)
 
         if idx == 0:
             # Row 1: Solid White Highlight row
@@ -412,15 +587,16 @@ def render_f1_broadcast(data: Dict[str, Any], output_path: str) -> str:
                 fn_w = draw.textlength(first_name + " ", font=font_row_reg)
                 draw.text((136, ry1 + 12), first_name + " ", fill="#333333", font=font_row_reg)
                 draw.text((136 + fn_w, ry1 + 12), last_name.upper(), fill="#000000", font=font_row_bold)
-                team_disp = (team[:22] + "..") if len(team) > 24 else team
-                draw.text((380, ry1 + 12), team_disp.upper(), fill="#000000", font=font_row_bold)
+                team_disp = (team[:20] + "..") if len(team) > 22 else team
+                draw.text((390, ry1 + 12), team_disp.upper(), fill="#000000", font=font_row_bold)
 
-            # Metric
-            draw.text((680, ry1 + 12), metric_str, fill="#000000", font=font_row_bold)
+            # Metric (right-aligned so long race times never collide)
+            mw = draw.textlength(metric_str, font=font_row_bold)
+            draw.text((metric_right_x - mw, ry1 + 12), metric_str, fill="#000000", font=font_row_bold)
 
-            # Red broadcast tyre badge only in live session timing
-            if not is_standings:
-                draw.text((775, ry1 + 12), "S", fill=accent_red, font=font_row_bold)
+            if has_any_tyre and tyre_code in tyre_colors:
+                tc = "#111111" if tyre_code == "H" else tyre_colors[tyre_code]
+                draw.text((tbl_x2 - 28, ry1 + 12), tyre_code, fill=tc, font=font_row_bold)
         else:
             # Rows 2-10: Dark sleek rows
             row_bg = "#11151F" if idx % 2 == 1 else "#141A26"
@@ -439,15 +615,15 @@ def render_f1_broadcast(data: Dict[str, Any], output_path: str) -> str:
                 fn_w = draw.textlength(first_name + " ", font=font_row_reg)
                 draw.text((136, ry1 + 12), first_name + " ", fill="#CBD5E1", font=font_row_reg)
                 draw.text((136 + fn_w, ry1 + 12), last_name.upper(), fill="#FFFFFF", font=font_row_bold)
-                team_disp = (team[:22] + "..") if len(team) > 24 else team
-                draw.text((380, ry1 + 12), team_disp.upper(), fill="#B4C0CE", font=font_row_bold)
+                team_disp = (team[:20] + "..") if len(team) > 22 else team
+                draw.text((390, ry1 + 12), team_disp.upper(), fill="#B4C0CE", font=font_row_bold)
 
-            # Metric
-            draw.text((680, ry1 + 12), metric_str, fill="#FFFFFF", font=font_row_bold)
+            # Metric (right-aligned)
+            mw = draw.textlength(metric_str, font=font_row_bold)
+            draw.text((metric_right_x - mw, ry1 + 12), metric_str, fill="#FFFFFF", font=font_row_bold)
 
-            # Red broadcast tyre badge only in live session timing
-            if not is_standings:
-                draw.text((775, ry1 + 12), "S", fill=accent_red, font=font_row_bold)
+            if has_any_tyre and tyre_code in tyre_colors:
+                draw.text((tbl_x2 - 28, ry1 + 12), tyre_code, fill=tyre_colors[tyre_code], font=font_row_bold)
 
     # 5. Right Side Leader Spotlight
     if leader_item:
@@ -456,9 +632,8 @@ def render_f1_broadcast(data: Dict[str, Any], output_path: str) -> str:
         leader_last = leader_item.get("last_name", "")
         leader_team = leader_item.get("team", "")
 
-        # Watermark in Background
-        draw.text((790, 110), leader_num, fill="#12242B", font=font_spot_num)
-        draw.text((790, 110), leader_num, fill="#16383E", font=font_spot_num)
+        # Subtle watermark number in background
+        draw.text((818, 108), leader_num, fill="#162A34", font=font_spot_num)
 
         if not is_constructor:
             # Composite Driver Photo Cutout
@@ -467,22 +642,59 @@ def render_f1_broadcast(data: Dict[str, Any], output_path: str) -> str:
                 crop_h = int(cutout.height * 0.72)
                 cropped = cutout.crop((0, 0, cutout.width, crop_h))
                 aspect = cropped.width / cropped.height
-                target_h = 550
+                target_h = 540
                 target_w = int(target_h * aspect)
                 scaled_driver = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
-                paste_x = 860
-                paste_y = 125
+                paste_x = min(W - target_w - 10, 885)
+                paste_y = 115
                 img.paste(scaled_driver, (paste_x, paste_y), mask=scaled_driver)
 
-            draw.text((810, 545), leader_first, fill="#FFFFFF", font=font_spot_name_first)
-            draw.text((810, 570), leader_last.upper(), fill=leader_team_color, font=font_spot_name_last)
-            draw.text((810, 620), leader_team.upper(), fill="#FFFFFF", font=font_spot_team)
+            # Smooth dark bottom scrim behind driver name so text pops cleanly over cutout
+            scrim_x1, scrim_y1, scrim_x2, scrim_y2 = 805, 470, W, H
+            scrim = Image.new("RGBA", (scrim_x2 - scrim_x1, scrim_y2 - scrim_y1), (0, 0, 0, 0))
+            sdraw = ImageDraw.Draw(scrim)
+            sh_tot = scrim_y2 - scrim_y1
+            for sy in range(sh_tot):
+                t = sy / float(max(1, sh_tot - 1))
+                alpha = int(235 * (t ** 1.35))
+                sdraw.line([(0, sy), (scrim_x2 - scrim_x1, sy)], fill=(12, 15, 22, alpha))
+            img.paste(Image.alpha_composite(img.crop((scrim_x1, scrim_y1, scrim_x2, scrim_y2)).convert("RGBA"), scrim).convert("RGB"), (scrim_x1, scrim_y1))
+            draw = ImageDraw.Draw(img)
+
+            # Auto-fit last name font size so long names never clip past right edge
+            spot_last_upper = leader_last.upper()
+            last_size = 36
+            f_last = _get_font(F1_BLACK, last_size)
+            while last_size > 22 and draw.textlength(spot_last_upper, font=f_last) > (W - 840):
+                last_size -= 2
+                f_last = _get_font(F1_BLACK, last_size)
+
+            # Accent bar next to spotlight name
+            draw.rounded_rectangle([(820, 540), (826, 646)], radius=3, fill=leader_team_color)
+            draw.text((840, 538), leader_first, fill="#E2E8F0", font=font_spot_name_first)
+            draw.text((840, 564), spot_last_upper, fill=leader_team_color, font=f_last)
+            draw.text((840, 616), leader_team.upper(), fill="#FFFFFF", font=font_spot_team)
         else:
-            # Constructor Spotlight
-            draw.text((810, 260), "1ST PLACE", fill="#9CA8B6", font=font_spot_name_first)
-            draw.text((810, 290), leader_last.upper(), fill=leader_team_color, font=font_spot_name_last)
-            pts_c = str(leader_item.get("points", "0")) + " POINTS"
-            draw.text((810, 350), pts_c, fill="#FFFFFF", font=font_spot_team)
+            # Constructor Spotlight (sleek broadcast card)
+            card_x1, card_y1, card_x2, card_y2 = 825, 230, 1200, 465
+            draw.rounded_rectangle([(card_x1, card_y1), (card_x2, card_y2)], radius=12, fill="#121826", outline="#243045", width=2)
+            draw.rounded_rectangle([(card_x1, card_y1), (card_x1 + 8, card_y2)], radius=4, fill=leader_team_color)
+
+            draw.text((card_x1 + 28, card_y1 + 28), "CONSTRUCTOR LEADER", fill="#9CA8B6", font=_get_font(F1_BOLD, 13))
+
+            c_name = leader_last.upper()
+            c_size = 34
+            f_c = _get_font(F1_BLACK, c_size)
+            while c_size > 20 and draw.textlength(c_name, font=f_c) > (card_x2 - card_x1 - 56):
+                c_size -= 2
+                f_c = _get_font(F1_BLACK, c_size)
+            draw.text((card_x1 + 28, card_y1 + 68), c_name, fill=leader_team_color, font=f_c)
+
+            # Points badge pill
+            pts_c = f"{leader_item.get('points', '0')} POINTS"
+            pill_y1 = card_y1 + 145
+            draw.rounded_rectangle([(card_x1 + 28, pill_y1), (card_x1 + 230, pill_y1 + 48)], radius=8, fill="#1B2436", outline=leader_team_color, width=2)
+            draw.text((card_x1 + 46, pill_y1 + 13), pts_c, fill="#FFFFFF", font=font_spot_team)
 
     # 6. Bottom Brand Bar
     draw.rectangle([(40, 665), (48, 680)], fill=accent_red)
@@ -598,7 +810,8 @@ def render_motogp_broadcast(data: Dict[str, Any], output_path: str) -> str:
     font_leader = _get_font(MGP_DISPLAY, 58)
     tx = tbl_x2 - draw.textlength(leader_text, font=font_leader) - 25
     ty = card_y1 + 12
-    draw.text((tx, ty), leader_text, font=font_leader, fill=leader_color, stroke_width=2, stroke_fill="#000000")
+    draw.text((tx + 2, ty + 2), leader_text, font=font_leader, fill="#000000", stroke_width=2, stroke_fill="#000000")
+    draw.text((tx, ty), leader_text, font=font_leader, fill=leader_color, stroke_width=2, stroke_fill="#FFFFFF")
 
     # Leader Cutout Photo (Head and shoulders extending ABOVE top of card)
     cutout = _get_motogp_rider_cutout(leader_last_clean, leader_first_clean)
@@ -666,23 +879,35 @@ def render_motogp_broadcast(data: Dict[str, Any], output_path: str) -> str:
             if k in t_low:
                 mfg_code = k
                 break
-    draw_manufacturer_mark(draw, img, tbl_x1 + 420, row1_y1 + 25, mfg_code or "ktm")
+    is_timed_session = session_type in ("Q", "QUALI", "QUALIFYING", "FP", "PR", "PRACTICE")
+    pts_box_w = 104 if is_timed_session else 75
+    mfg_cx = tbl_x1 + (392 if is_timed_session else 420)
+    sep1_x = tbl_x1 + (426 if is_timed_session else 460)
+    sep2_x = tbl_x2 - pts_box_w - 6
+    gap_cx = (sep1_x + sep2_x) // 2
 
-    # Far Right Solid White Box for Points / Metric
-    pts_box_w = 75
+    draw_manufacturer_mark(draw, img, mfg_cx, row1_y1 + 25, mfg_code or "ktm")
+
+    # Far Right Solid White Box for Points / Best Lap Time
     pts_box_x = tbl_x2 - pts_box_w
     draw.rounded_rectangle([(pts_box_x, row1_y1), (tbl_x2, row1_y2)], radius=6, corners=(False, True, False, False), fill="#FFFFFF")
-    font_pts_bold = _get_font(MGP_DISPLAY, 30)
-    pts_str = str(leader_item.get("points") or leader_item.get("time", "0"))
-    pw = draw.textlength(pts_str, font=font_pts_bold)
-    draw.text((pts_box_x + (pts_box_w - pw) / 2, row1_y1 + 10), pts_str, fill="#000000", font=font_pts_bold)
+    if is_timed_session:
+        pts_str = str(leader_item.get("time") or leader_item.get("points") or "-")
+        font_pts_bold = _get_font(SYS_BOLD, 16)
+        pw = draw.textlength(pts_str, font=font_pts_bold)
+        draw.text((pts_box_x + (pts_box_w - pw) / 2, row1_y1 + 15), pts_str, fill="#000000", font=font_pts_bold)
+    else:
+        font_pts_bold = _get_font(MGP_DISPLAY, 30)
+        pts_str = str(leader_item.get("points") or leader_item.get("time", "0"))
+        pw = draw.textlength(pts_str, font=font_pts_bold)
+        draw.text((pts_box_x + (pts_box_w - pw) / 2, row1_y1 + 10), pts_str, fill="#000000", font=font_pts_bold)
 
     # 5. Rows 2 to 10
     row_h = 45
     start_y = row1_y2
     font_row_pos = _get_font(MGP_DISPLAY, 20)
-    font_gap = _get_font(SYS_REG, 14)
-    font_pts = _get_font(MGP_DISPLAY, 24)
+    font_gap = _get_font(SYS_REG, 13 if is_timed_session else 14)
+    font_pts = _get_font(SYS_BOLD, 15) if is_timed_session else _get_font(MGP_DISPLAY, 24)
 
     is_standings_mgp = "STANDINGS" in session_type or "CHAMPIONSHIP" in title_l2
 
@@ -746,11 +971,11 @@ def render_motogp_broadcast(data: Dict[str, Any], output_path: str) -> str:
                 if k in t_low:
                     mfg = k
                     break
-        draw_manufacturer_mark(draw, img, tbl_x1 + 420, ry1 + 22, mfg)
+        draw_manufacturer_mark(draw, img, mfg_cx, ry1 + 22, mfg)
 
         # Vertical column separators
-        draw.line([(tbl_x1 + 460, ry1 + 8), (tbl_x1 + 460, ry2 - 8)], fill="#1E2026", width=1)
-        draw.line([(tbl_x1 + 525, ry1 + 8), (tbl_x1 + 525, ry2 - 8)], fill="#1E2026", width=1)
+        draw.line([(sep1_x, ry1 + 8), (sep1_x, ry2 - 8)], fill="#1E2026", width=1)
+        draw.line([(sep2_x, ry1 + 8), (sep2_x, ry2 - 8)], fill="#1E2026", width=1)
 
         # Gap column
         gap_str = str(item.get("gap", ""))
@@ -768,12 +993,17 @@ def render_motogp_broadcast(data: Dict[str, Any], output_path: str) -> str:
 
         if gap_str:
             gw = draw.textlength(gap_str, font=font_gap)
-            draw.text((tbl_x1 + 492 - gw / 2, ry1 + 13), gap_str, fill="#A0A8B4", font=font_gap)
+            draw.text((gap_cx - gw / 2, ry1 + 14), gap_str, fill="#A0A8B4", font=font_gap)
 
-        # Points / Time column
-        p_str = str(item.get("points") or item.get("time", "0"))
-        pw = draw.textlength(p_str, font=font_pts)
-        draw.text((tbl_x2 - 35 - pw / 2, ry1 + 10), p_str, fill="#FFFFFF", font=font_pts)
+        # Points / Best Lap Time column
+        if is_timed_session:
+            p_str = str(item.get("time") or "-")
+            pw = draw.textlength(p_str, font=font_pts)
+            draw.text((pts_box_x + (pts_box_w - pw) / 2, ry1 + 13), p_str, fill="#FFFFFF", font=font_pts)
+        else:
+            p_str = str(item.get("points") or item.get("time", "0"))
+            pw = draw.textlength(p_str, font=font_pts)
+            draw.text((pts_box_x + (pts_box_w - pw) / 2, ry1 + 10), p_str, fill="#FFFFFF", font=font_pts)
 
     # 6. Bottom MotoGP Logo
     logo_path = "racing/assets/motogp_logo_clean.png"

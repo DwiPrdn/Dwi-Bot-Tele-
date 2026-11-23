@@ -145,8 +145,48 @@ API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 _default_bot_id = int(BOT_TOKEN.split(":")[0]) if ":" in BOT_TOKEN else 0
 BOT_ID = int(os.getenv("BOT_ID") or str(_default_bot_id))
-BOT_USERNAME = os.getenv("BOT_USERNAME", "Plendes_bot")
+BOT_USERNAME = (os.getenv("BOT_USERNAME", "Plendes_bot") or "Plendes_bot").lstrip("@").strip() or "Plendes_bot"
+BOT_MENTION_RE = rf"(?:@{re.escape(BOT_USERNAME)})?"
+
+def cmd_pat(cmd_expr: str, args_expr: str = r"\s*", prefixes: str = "/!") -> re.Pattern:
+    """
+    Build a strict, case-insensitive command regex bound ONLY to this bot's username.
+    Matches /cmd, !cmd, /cmd@<BOT_USERNAME> (any case), and strictly rejects
+    /cmd@AnotherBot or prefix collisions like /helpme, /banner, /drawing, /quote.
+    """
+    return re.compile(rf"^[{re.escape(prefixes)}]{cmd_expr}{BOT_MENTION_RE}{args_expr}$", re.I)
+
+KNOWN_BOT_COMMANDS = frozenset({
+    "start", "help", "chatowner", "askowner", "tanyaowner", "contactowner",
+    "stopchat", "endchat", "ping", "update", "restart",
+    "changelog", "changelogs", "whatsnew", "list", "ann",
+    "addsu", "rmsu", "bl", "unbl", "perm", "permlist",
+    "statusai", "setstyle", "vidset", "draw", "msc",
+    "aigv", "aigm", "asupopt", "asupan", "ban", "info",
+    "praytime", "stats", "mirror", "snatch", "qu",
+    "racing", "f1", "motogp",
+    "filter", "stopall", "stop", "filters",
+    "save", "get", "notes", "clear", "notereply", "notesreply",
+    "welcome", "setwelcome", "resetwelcome", "verify",
+    "dl", "download", "unduh",
+})
+
 OWNER_ID = int(os.getenv("OWNER_ID") or 0)
+OWNER_IDS = {OWNER_ID} if OWNER_ID else set()
+for _extra_raw in (os.getenv("SECOND_OWNER_ID", ""), os.getenv("OWNER_IDS", "")):
+    for _tok in _extra_raw.split(","):
+        _tok = _tok.strip()
+        if _tok.isdigit():
+            OWNER_IDS.add(int(_tok))
+
+
+def is_owner_user(user_id) -> bool:
+    if not user_id:
+        return False
+    try:
+        return int(user_id) in OWNER_IDS
+    except (ValueError, TypeError):
+        return False
 sticker_snatcher = StickerSnatcher(bot_token=BOT_TOKEN, bot_username=BOT_USERNAME)
 
 _raw_gemini_keys = os.getenv("GEMINI_KEYS", "")
@@ -1109,7 +1149,7 @@ def is_owner_or_su(user_id):
         uid = int(user_id)
     except (ValueError, TypeError):
         return False
-    if uid == OWNER_ID:
+    if is_owner_user(uid):
         return True
     special_users = load_db(DB_SPECIAL, default_type=list)
     return uid in special_users
@@ -1480,26 +1520,37 @@ async def general_middleware(event):
         return
 
     text = event.raw_text or ""
+    stripped_text = text.strip()
     uid = event.sender_id
     name = getattr(event.sender, 'first_name', 'Unknown') or "Unknown"
 
+    # Deteksi perintah + target @bot (misal /help@AnotherBot -> bukan buat bot ini!)
+    m_cmd_any = re.match(r'^[/!.]([a-zA-Z0-9_]+)(?:@([a-zA-Z0-9_]+))?(?:\s|$)', stripped_text)
+    cmd_root = m_cmd_any.group(1).lower() if m_cmd_any else ""
+    cmd_target_bot = (m_cmd_any.group(2) or "").lower() if m_cmd_any else ""
+    is_for_other_bot = bool(cmd_target_bot and cmd_target_bot != BOT_USERNAME.lower())
+    is_own_cmd = bool(cmd_root and not is_for_other_bot and cmd_root in KNOWN_BOT_COMMANDS)
+
+    if is_for_other_bot:
+        # Perintah ditujukan ke bot lain (@AnotherBot): abaikan total agar tidak nimbrung/spam!
+        raise events.StopPropagation
+
     special_users = load_db(DB_SPECIAL, default_type=list)
-    is_owner = (uid == OWNER_ID)
+    is_owner = is_owner_user(uid)
     is_special = (uid in special_users)
 
     # 1. CEK BLACKLIST
     bl_users = load_db(DB_BLACKLIST, default_type=list)
     if uid in bl_users:
         # User sedang di-blacklist!
-        is_cmd = bool(re.match(r'^[/.!][a-zA-Z0-9_]+', text.strip()))
         has_url = bool(re.search(r'https?://[^\s]+', text))
 
         # Jika user menggunakan downloader (kirim link), bot reply nothing / silent
         if has_url:
             raise events.StopPropagation
 
-        # Jika user menjalankan perintah bot (all command):
-        if is_cmd:
+        # Jika user menjalankan perintah milik bot ini:
+        if is_own_cmd:
             # Peringatan hanya ditampilkan 1 kali agar tidak spamming
             if uid not in bl_notified_users:
                 bl_notified_users.add(uid)
@@ -1519,17 +1570,16 @@ async def general_middleware(event):
     # 2. CEK PERIZINAN GRUP (GROUP PERMISSIONS)
     # Owner & Super User bebas dari batasan izin grup
     if event.is_group and not (is_owner or is_special):
-        m_cmd = re.match(r'^[/.!]([a-zA-Z0-9_]+)', text.strip())
-        cmd_root = m_cmd.group(1).lower() if m_cmd else ""
         has_url = bool(re.search(r'https?://[^\s]+', text))
+        own_cmd_root = cmd_root if is_own_cmd else ""
 
-        target_feature = COMMAND_TO_FEATURE.get(cmd_root, "all") if cmd_root else "all"
+        target_feature = COMMAND_TO_FEATURE.get(own_cmd_root, "all") if own_cmd_root else "all"
         allowed, reason = check_group_permission(event.chat_id, target_feature)
 
         if not allowed:
             if reason == "group_disabled":
-                # Jika seluruh bot belum diizinkan di grup ini
-                if cmd_root:
+                # Jika seluruh bot belum diizinkan di grup ini (hanya balas untuk perintah milik bot ini)
+                if own_cmd_root:
                     try:
                         await event.reply(
                             "⚠️ **AKSES GRUP BELUM DIIZINKAN**\n"
@@ -1549,7 +1599,7 @@ async def general_middleware(event):
             elif reason == "feature_disabled":
                 # Fitur spesifik ini dimatikan di grup ini
                 feature_name = target_feature if target_feature != "all" else "Fitur ini"
-                if cmd_root:
+                if own_cmd_root:
                     try:
                         await event.reply(
                             "⚠️ **FITUR DINONAKTIFKAN**\n"
@@ -1583,7 +1633,7 @@ def get_help_text():
         "Silakan pilih kategori fitur di bawah ini buat melihat daftar command lengkap dan panduan penggunaannya:\n"
     )
 
-@app.on(events.NewMessage(pattern=re.compile(r'^[/!]start(?:@\w+)?(?:\s+(.*))?', re.I)))
+@app.on(events.NewMessage(pattern=cmd_pat("start", r"(?:\s+([\s\S]*))?")))
 async def cmd_start(event):
     payload = event.pattern_match.group(1)
     if payload and payload.strip().startswith("verify_"):
@@ -1600,7 +1650,7 @@ async def cmd_start(event):
     )
     await event.reply(start_text, buttons=get_main_menu(), parse_mode='html')
 
-@app.on(events.NewMessage(pattern=re.compile(r'^[/!]help(?:@\w+)?(?:\s+(.*))?', re.I)))
+@app.on(events.NewMessage(pattern=cmd_pat("help", r"(?:\s+([\s\S]*))?")))
 async def cmd_help(event):
     """
     Panduan lengkap seluruh perintah & fungsi bot @Plendes_bot.
@@ -1608,7 +1658,7 @@ async def cmd_help(event):
     await event.reply(get_help_text(), buttons=get_help_menu(event.sender_id), parse_mode='html')
 # --- [ FITUR CHAT DENGAN OWNER (/chatowner, /stopchat) ] ---
 
-@app.on(events.NewMessage(pattern=re.compile(r'^[/!](chatowner|askowner|tanyaowner|contactowner)(?:@\w+)?$', re.I)))
+@app.on(events.NewMessage(pattern=cmd_pat("(chatowner|askowner|tanyaowner|contactowner)")))
 async def cmd_chatowner(event):
     if not event.is_private:
         return await event.reply("⚠️ Perintah ini cuma bisa dipakai di Private Chat (PC) dengan bot ya!")
@@ -1787,7 +1837,7 @@ async def cb_chatowner(event):
             await event.answer("Sesi chat ini sudah tidak aktif.", alert=True)
 
 
-@app.on(events.NewMessage(pattern=re.compile(r'^[/!](stopchat|endchat)(?:@\w+)?$', re.I)))
+@app.on(events.NewMessage(pattern=cmd_pat("(stopchat|endchat)")))
 async def cmd_stopchat(event):
     if not event.is_private:
         return
@@ -1856,7 +1906,7 @@ async def chatowner_mirror_relay(event):
 
     if uid == active_user:
         text_raw = (event.raw_text or "").strip()
-        if re.match(r'^[/!](stopchat|endchat)(?:@\w+)?$', text_raw, re.I):
+        if cmd_pat("(stopchat|endchat)").match(text_raw):
             return
 
         replied = await event.get_reply_message() if event.is_reply else None
@@ -1912,16 +1962,16 @@ async def chatowner_mirror_relay(event):
         raise events.StopPropagation
 
 
-@app.on(events.NewMessage(pattern=re.compile(r'^[/!]ping(?:@\w+)?', re.I)))
+@app.on(events.NewMessage(pattern=cmd_pat("ping")))
 async def cmd_ping(event):
     start_time = datetime.now()
     msg = await event.reply("🏓 `Pinging...`", parse_mode='md')
     ping_time = (datetime.now() - start_time).microseconds / 1000
     await msg.edit(f"🏓 **Pong!**\nLatency: `{ping_time}ms`", parse_mode='md')
 
-@app.on(events.NewMessage(pattern=re.compile(r'^[/!](?:update|restart)(?:@\w+)?', re.I)))
+@app.on(events.NewMessage(pattern=cmd_pat("(?:update|restart)")))
 async def cmd_update(event):
-    if event.sender_id != OWNER_ID:
+    if not is_owner_user(event.sender_id):
         return
     msg = await event.reply("🔄 **Restarting System...**\nBot bakal nyala lagi dalam beberapa detik.", parse_mode='md')
     try:
@@ -1946,7 +1996,7 @@ async def cmd_update(event):
     os.chdir(os.path.dirname(script_path))
     os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
 
-@app.on(events.NewMessage(pattern=r'^[/!](changelog|changelogs|whatsnew)'))
+@app.on(events.NewMessage(pattern=cmd_pat("(changelog|changelogs|whatsnew)")))
 async def cmd_changelog(event):
     if not os.path.exists(CHANGELOG_FILE):
         return await event.reply("📋 Belum ada file changelog yang tercatat.", parse_mode='md')
@@ -1959,9 +2009,9 @@ async def cmd_changelog(event):
     except Exception as e:
         await event.reply(f"❌ Gagal membaca changelog: `{e}`")
 
-@app.on(events.NewMessage(pattern=r'^[/!]list'))
+@app.on(events.NewMessage(pattern=cmd_pat("list")))
 async def cmd_list(event):
-    if event.sender_id != OWNER_ID: return
+    if not is_owner_user(event.sender_id): return
     m = await event.reply("⏳ <code>Narik data bentar...</code>", parse_mode='html')
     
     saved_chats = get_saved_chats()
@@ -1995,13 +2045,13 @@ async def cmd_list(event):
     if len(final_text) > 4000: final_text = final_text[:4000] + "\n\n<i>...(Teks kepanjangan, terpotong)</i>"
     await m.edit(final_text, parse_mode='html')
 
-@app.on(events.NewMessage(pattern=r'^[/!]ann(.*)'))
+@app.on(events.NewMessage(pattern=cmd_pat("ann", r"(?:\s+([\s\S]*))?")))
 async def broadcast_announcement(event):
     special_users = load_db(DB_SPECIAL, default_type=list)
-    if event.sender_id != OWNER_ID and event.sender_id not in special_users:
+    if not is_owner_user(event.sender_id) and event.sender_id not in special_users:
         return await event.reply("⛔ Akses ditolak! Cuma Owner/SpecUser yg bisa make.")
         
-    pengumuman = event.pattern_match.group(1).strip()
+    pengumuman = (event.pattern_match.group(1) or "").strip()
     
     if not pengumuman and not event.photo and not event.video and not event.document: 
         return await event.reply("⚠️ Format salah!\nKirim <code>/ann isi pesan</code> atau kirim gambar/video pakai caption <code>/ann isi pesan</code>", parse_mode='html')
@@ -2038,11 +2088,11 @@ async def broadcast_announcement(event):
     await m.edit(f"✅ <b>Broadcast selesai</b>!\nSukses: {sukses} | Gagal: {gagal}", parse_mode='html')
     
 # --- [ ADMIN & BLACKLIST MANAGEMENT ] ---
-@app.on(events.NewMessage(pattern=r'^[/!](addsu|rmsu|bl|unbl)(?:\s+(.*))?'))
+@app.on(events.NewMessage(pattern=cmd_pat("(addsu|rmsu|bl|unbl)", r"(?:\s+([\s\S]*))?")))
 async def manage_users(event):
     uid = event.sender_id
     args = event.text.split()
-    cmd = args[0][1:].lower()
+    cmd = event.pattern_match.group(1).lower()
     
     target_id = None
     reply = await event.get_reply_message()
@@ -2058,7 +2108,7 @@ async def manage_users(event):
     special_users = load_db(DB_SPECIAL, default_type=list)
     bl_users = load_db(DB_BLACKLIST, default_type=list)
     
-    is_owner = (uid == OWNER_ID)
+    is_owner = is_owner_user(uid)
     is_special = (uid in special_users)
     
     if cmd in ["addsu", "rmsu"] and not is_owner:
@@ -2081,7 +2131,7 @@ async def manage_users(event):
         else: await event.reply("User bukan Super User.")
             
     elif cmd == "bl":
-        if target_id == OWNER_ID or target_id in special_users:
+        if is_owner_user(target_id) or target_id in special_users:
             return await event.reply("⛔ Tidak bisa mem-blacklist Owner atau Super User!")
         if target_id not in bl_users:
             bl_users.append(target_id)
@@ -2099,11 +2149,11 @@ async def manage_users(event):
         else: await event.reply("User tidak ada di daftar Blacklist.")
 
 # --- [ GROUP PERMISSIONS: /perm & /permlist ] ---
-@app.on(events.NewMessage(pattern=re.compile(r"^[/!](perm|permlist)(?:@\w+)?(?:\s+(.*))?$", re.I)))
+@app.on(events.NewMessage(pattern=cmd_pat("(perm|permlist)", r"(?:\s+([\s\S]*))?")))
 async def cmd_perm(event):
     uid = event.sender_id
     special_users = load_db(DB_SPECIAL, default_type=list)
-    is_owner = (uid == OWNER_ID)
+    is_owner = is_owner_user(uid)
     is_special = (uid in special_users)
 
     if not (is_owner or is_special):
@@ -2412,17 +2462,17 @@ async def on_bot_group_join_event(event):
                 pass
 
 # --- [ USER SETTINGS COMMANDS ] ---
-@app.on(events.NewMessage(pattern=r"^[/!]statusai(?:@Plendes_bot)?$"))
+@app.on(events.NewMessage(pattern=cmd_pat("statusai")))
 async def cmd_status_ai(event):
     uid = str(event.sender_id)
     styles = load_db(DB_STYLES)
     st_now = styles.get(uid, DEFAULT_STYLE)
     await event.reply(f"🎭 <b>Kepribadian AI Aktif:</b>\n<code>{html.escape(st_now)}</code>", parse_mode='html')
 
-@app.on(events.NewMessage(pattern=r"^[/!]setstyle(?:@Plendes_bot)?\s*(.*)"))
+@app.on(events.NewMessage(pattern=cmd_pat("setstyle", r"(?:\s+([\s\S]*))?")))
 async def cmd_set_style(event):
     uid = str(event.sender_id)
-    st_in = event.pattern_match.group(1).strip()
+    st_in = (event.pattern_match.group(1) or "").strip()
     if not st_in:
         return await event.reply("❌ <b>Cara Pakai</b>:\n<code>/setstyle [gaya bahasa persona]</code>\n\nContoh: <code>/setstyle cewek tsundere imut yang perhatian tapi gengsi</code>", parse_mode='html')
         
@@ -2436,7 +2486,7 @@ async def cmd_set_style(event):
     
     await event.reply(f"✅ <b>Kepribadian Berhasil Diubah!</b>\nSekarang AI akan merespons dengan gaya:\n<code>{html.escape(st_in)}</code>", parse_mode='html')
 
-@app.on(events.NewMessage(pattern=r"^[/!]vidset"))
+@app.on(events.NewMessage(pattern=cmd_pat("vidset")))
 async def cmd_resolusi(event):
     cur = get_user_res(event.sender_id)
     cur_label = "Best (Max)" if cur == "best" else f"{cur}p"
@@ -2473,22 +2523,180 @@ async def cb_set_resolution(event):
     except Exception:
         pass
 
-@app.on(events.NewMessage(pattern=r"^[/!]draw\s*(.*)"))
-async def cmd_draw(event):
-    prompt = event.pattern_match.group(1).strip()
-    if not prompt: return await event.reply("🖼️ Mau gambar apa? Contoh: <code>/draw kucing astronot di bulan</code>", parse_mode='html')
-    
-    msg = await event.reply("🎨 <code>Sedang menggambar...</code>", parse_mode='html')
-    encoded_prompt = urllib.parse.quote(prompt)
-    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1024&height=1024&nologo=true"
-    
+async def _enhance_draw_prompt(raw_prompt: str) -> str:
+    """Translate/enhance short or non-English prompts into rich visual English prompts via Gemini 3.x (Groq fallback)."""
+    sys_msg = (
+        "You are an expert AI image prompt engineer. Translate (if non-English) and expand the user's request "
+        "into a single vivid English image-generation prompt (max 55 words) keeping every key element, subject, "
+        "setting, and mood, plus crisp lighting and composition details. Output ONLY the prompt text, no quotes."
+    )
+    timeout = aiohttp.ClientTimeout(total=6)
+
+    # 1. Try Gemini 3.x models
+    keys = [k for k in GEMINI_KEYS if k and k.strip()]
+    if keys:
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": raw_prompt}]}],
+            "systemInstruction": {"parts": [{"text": sys_msg}]},
+            "generationConfig": {"temperature": 0.6, "maxOutputTokens": 120},
+        }
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for model in ("gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-3.8-flash"):
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={keys[0]}"
+                    async with session.post(url, json=payload) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            txt = (
+                                data.get("candidates", [{}])[0]
+                                .get("content", {})
+                                .get("parts", [{}])[0]
+                                .get("text", "")
+                                .strip()
+                            )
+                            if txt and len(txt) >= 12:
+                                return txt
+        except Exception:
+            pass
+
+    # 2. Fast Groq fallback (if valid GROQ_KEY is configured)
+    groq_key = (os.getenv("GROQ_KEY") or "").strip()
+    groq_model = (os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile").strip()
+    if groq_key:
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": groq_model,
+                        "messages": [
+                            {"role": "system", "content": sys_msg},
+                            {"role": "user", "content": raw_prompt},
+                        ],
+                        "temperature": 0.6,
+                        "max_tokens": 120,
+                    },
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        txt = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+                        if txt and len(txt) >= 12:
+                            return txt
+        except Exception:
+            pass
+
+    # 3. Ultra-reliable Google Translate auto->en fallback so Indonesian/non-English prompts always match FLUX accurately
     try:
-        caption = f"🎨 <b>Prompt:</b> {html.escape(prompt)}"
-        await app.send_message(event.chat_id, caption, file=url, parse_mode='html')
+        q = urllib.parse.quote(raw_prompt)
+        gt_url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q={q}"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.get(gt_url) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, list) and data and isinstance(data[0], list):
+                        translated = "".join(seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0]).strip()
+                        if translated:
+                            return f"{translated}, highly detailed, crisp lighting, sharp focus, masterpiece quality"
+    except Exception:
+        pass
+
+    return raw_prompt
+
+
+async def _generate_flux_image(prompt: str) -> Optional[Tuple[bytes, str]]:
+    """Generate 1024x1024 watermark-free image via FLUX.1 public Gradio Spaces with Pollinations fallback."""
+    headers = {"User-Agent": "PlendesBot/2.0"}
+    hf_token = (os.getenv("HF_TOKEN") or "").strip()
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+
+    flux_spaces = [
+        ("https://black-forest-labs-flux-1-schnell.hf.space", [prompt, 0, True, 1024, 1024, 4], "FLUX.1-schnell"),
+        ("https://evalstate-flux1-schnell.hf.space", [prompt, 0, True, 1024, 1024, 4], "FLUX.1-schnell"),
+        ("https://multimodalart-flux-1-merged.hf.space", [prompt, 0, True, 1024, 1024, 3.5, 8], "FLUX.1-merged"),
+    ]
+    for base, data_args, label in flux_spaces:
+        try:
+            timeout = aiohttp.ClientTimeout(total=45)
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.post(f"{base}/gradio_api/call/infer", json={"data": data_args}) as resp:
+                    if resp.status != 200:
+                        continue
+                    j = await resp.json()
+                    event_id = j.get("event_id")
+                    if not event_id:
+                        continue
+                    async with session.get(f"{base}/gradio_api/call/infer/{event_id}") as sse_resp:
+                        sse_text = await sse_resp.text()
+                        if "event: error" in sse_text:
+                            continue
+                        data_lines = [ln[5:].strip() for ln in sse_text.splitlines() if ln.startswith("data:")]
+                        for dl in reversed(data_lines):
+                            try:
+                                parsed = json.loads(dl)
+                                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                                    file_url = parsed[0].get("url")
+                                    if file_url:
+                                        async with session.get(file_url) as img_resp:
+                                            if img_resp.status == 200:
+                                                raw = await img_resp.read()
+                                                if len(raw) > 5000:
+                                                    return raw, label
+                            except Exception:
+                                continue
+        except Exception as e:
+            logger.warning(f"[cmd_draw] {label} ({base}) failed: {e}")
+
+    # 2. Fallback: Pollinations (downloaded & validated as real image)
+    try:
+        encoded = urllib.parse.quote(prompt)
+        seed = random.randint(1, 999999)
+        url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&nologo=true&seed={seed}"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35), headers=headers) as session:
+            async with session.get(url) as resp:
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status == 200 and ct.startswith("image/"):
+                    raw = await resp.read()
+                    if len(raw) > 5000:
+                        return raw, "Pollinations"
+    except Exception as e:
+        logger.warning(f"[cmd_draw] Pollinations fallback error: {e}")
+
+    return None
+
+
+@app.on(events.NewMessage(pattern=cmd_pat("draw", r"(?:\s+([\s\S]*))?")))
+async def cmd_draw(event):
+    prompt = (event.pattern_match.group(1) or "").strip()
+    if not prompt:
+        return await event.reply("🖼️ Mau gambar apa? Contoh: <code>/draw kucing astronot di bulan</code>", parse_mode='html')
+
+    msg = await event.reply("🎨 <code>Sedang menggambar dengan FLUX HD...</code>", parse_mode='html')
+    try:
+        enhanced = await _enhance_draw_prompt(prompt)
+        result = await _generate_flux_image(enhanced)
+        if not result:
+            return await msg.edit("❌ Gagal render gambar (server generator sedang sibuk). Coba lagi sebentar ya!")
+
+        raw_bytes, engine_name = result
+        # Convert to crisp high-quality JPEG so Telegram renders as Photo (not Document)
+        out_bio = io.BytesIO()
+        out_bio.name = "draw_hd.jpg"
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                im.convert("RGB").save(out_bio, format="JPEG", quality=95, subsampling=0, optimize=True)
+            out_bio.seek(0)
+        except Exception:
+            out_bio = io.BytesIO(raw_bytes)
+            out_bio.name = "draw_hd.jpg"
+
+        caption = f"🎨 <b>Prompt:</b> {html.escape(prompt)}\n<i>⚡ Engine: {engine_name} • 1024×1024</i>"
+        await app.send_file(event.chat_id, file=out_bio, caption=caption, parse_mode='html', force_document=False)
         await msg.delete()
     except Exception as e:
         logger.error(f"Gagal render gambar: {e}", exc_info=True)
-        await msg.edit(f"❌ Gagal render gambar: `{str(e)[:50]}`")
+        await msg.edit(f"❌ Gagal render gambar: <code>{html.escape(str(e)[:120])}</code>", parse_mode='html')
 
 #--- [ MSC ] ---
 
@@ -2591,106 +2799,79 @@ async def download_and_send_soundcloud_audio(event, msg, uid, url):
         shutil.rmtree(dl_dir, ignore_errors=True)
 
 
+def _make_msc_audio_progress_cb(msg, action_dl: str = "📥 Downloading YouTube Audio...", action_conv: str = "⏳ `Download Selesai!`\n\n🎧 **SEKARANG LAGI CONVERT KE FLAC...**"):
+    """Non-blocking progress callback helper for aria2c /msc audio downloads."""
+    last_edit = [0.0]
+    last_stage = [""]
+    edit_lock = asyncio.Lock()
+
+    def _on_prog(percent=0.0, speed="-- MB/s", eta="--:--", stage="downloading", **_kw):
+        now = time.time()
+        stage_changed = (stage != last_stage[0])
+        is_done = float(percent) >= 100.0
+        if not stage_changed and not is_done and (now - last_edit[0] < 1.8):
+            return
+        last_edit[0] = now
+        last_stage[0] = stage
+        if stage == "converting":
+            txt, pm = action_conv, "md"
+        else:
+            txt = format_progress_status(
+                action=action_dl,
+                speed=str(speed or "-- MB/s"),
+                eta=str(eta or "--:--"),
+                percent=float(percent),
+            )
+            pm = None
+
+        async def _do_edit(force: bool = stage_changed or is_done):
+            if not force and edit_lock.locked():
+                return
+            async with edit_lock:
+                try:
+                    if pm:
+                        await msg.edit(txt, parse_mode=pm, buttons=None)
+                    else:
+                        await msg.edit(txt, buttons=None)
+                except Exception:
+                    pass
+
+        asyncio.ensure_future(_do_edit())
+
+    return _on_prog
+
+
 async def download_and_send_youtube_audio(event, msg, uid, url):
     dl_dir = f"{DBBOT}downloads/msc_yt_{uid}_{int(time.time() * 1000)}"
     os.makedirs(dl_dir, exist_ok=True)
     try:
-        await msg.edit("⏳ `Mulai mengunduh audio dari YouTube...`", parse_mode='md')
-        yt_args = [
-            "yt-dlp",
-            "--no-playlist", "--newline", "--no-colors",
-            "-f", "bestaudio/best",
-            "-N", "8", "--http-chunk-size", "10M",
-            "--extract-audio",
-            "--audio-format", "flac",
-            "--audio-quality", "0",
-            "--embed-metadata",
-            "--write-thumbnail",
-            "--write-info-json",
-            "--convert-thumbnails", "jpg",
-            "--parse-metadata", "channel:%(artist)s",
-            "--parse-metadata", "uploader:%(album_artist)s",
-            "--remote-components", "ejs:github",
-            *get_yt_cookies_args(),
-            "-o", f"{dl_dir}/%(title)s.%(ext)s",
-            url
-        ]
+        await msg.edit(
+            format_progress_status(action="📥 Downloading YouTube Audio...", speed="-- MB/s", eta="--:--", percent=0.0),
+            buttons=None,
+        )
+        yt_cookie = f"{DBBOT}cookies/cookies.txt"
+        sc = YouTubeScraper(download_dir=dl_dir, cookie_file=yt_cookie if os.path.exists(yt_cookie) else None)
+        res = await sc.download_audio_fast(
+            url,
+            out_dir=dl_dir,
+            audio_format="flac",
+            progress_callback=_make_msc_audio_progress_cb(msg),
+        )
 
-        process = await asyncio.create_subprocess_exec(*yt_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        last_edit_time = 0
-        error_log = []
+        if res.get("success") and res.get("data", {}).get("downloaded_files"):
+            post_data = res["data"]
+            actual_flac = post_data["downloaded_files"][0]
+            actual_thumb = post_data.get("thumb")
+            if actual_thumb and not os.path.exists(actual_thumb):
+                actual_thumb = None
 
-        while True:
-            line = await process.stdout.readline()
-            if not line: break
-            text_line = line.decode('utf-8', errors='ignore').strip()
-            if text_line: error_log.append(text_line)
-            if len(error_log) > 10: error_log.pop(0)
-
-            percent_match = re.search(r'([\d\.]+)%', text_line)
-            if percent_match:
-                now = time.time()
-                if now - last_edit_time > 2.5:
-                    pct = float(percent_match.group(1))
-                    spd_m = re.search(r'at\s+([\d\.]+\w+/s)', text_line)
-                    eta_m = re.search(r'ETA\s+([\d:]+)', text_line)
-                    spd = spd_m.group(1) if spd_m else "-- MB/s"
-                    eta = eta_m.group(1) if eta_m else "--:--"
-                    card = format_progress_status(action="📥 Downloading YouTube Audio...", speed=spd, eta=eta, percent=pct)
-                    try:
-                        await msg.edit(card, buttons=None)
-                        last_edit_time = now
-                    except: pass
-            elif "[ExtractAudio]" in text_line or "[ffmpeg]" in text_line:
-                now = time.time()
-                if now - last_edit_time > 3.0:
-                    try:
-                        await msg.edit("⏳ `Download Selesai!`\n\n🎧 **SEKARANG LAGI CONVERT KE FLAC...**", parse_mode='md', buttons=None)
-                        last_edit_time = now
-                    except: pass
-
-        await process.wait()
-
-        flac_files = glob.glob(f"{dl_dir}/*.flac")
-        jpg_files = glob.glob(f"{dl_dir}/*.jpg")
-        json_files = glob.glob(f"{dl_dir}/*.info.json")
-
-        meta = {}
-        if json_files:
-            try:
-                with open(json_files[0], "r", encoding="utf-8") as jf:
-                    meta = json.load(jf)
-            except Exception:
-                pass
-
-        if flac_files:
-            actual_flac = flac_files[0]
-            actual_thumb = jpg_files[0] if jpg_files else None
-            base_name = os.path.splitext(os.path.basename(actual_flac))[0]
-
-            raw_title = meta.get("track") or meta.get("title") or base_name
-            raw_artist = meta.get("artist") or meta.get("uploader") or meta.get("channel") or ""
-
-            clean_t = re.sub(r'[\(\[](?:official\s*(?:music\s*)?(?:video|audio|mv|lyric|lyrics)|lyrics?|audio|video|visualizer)[\)\]]', '', raw_title, flags=re.IGNORECASE).strip()
-
-            if " - " in clean_t:
-                parts = clean_t.split(" - ", 1)
-                artist_cand, title_cand = parts[0].strip(), parts[1].strip()
-                if not raw_artist or raw_artist.lower() in ("youtube", "unknown"):
-                    raw_artist = artist_cand
-                clean_t = title_cand
-            elif " – " in clean_t:
-                parts = clean_t.split(" – ", 1)
-                artist_cand, title_cand = parts[0].strip(), parts[1].strip()
-                if not raw_artist or raw_artist.lower() in ("youtube", "unknown"):
-                    raw_artist = artist_cand
-                clean_t = title_cand
-
-            artist_clean = raw_artist.strip() or "YouTube Artist"
-            title_clean = clean_t.strip() or base_name
-            duration_sec = int(meta.get("duration") or 0)
+            title_clean = post_data.get("title") or "YouTube Track"
+            artist_clean = post_data.get("artist") or "YouTube Artist"
+            duration_sec = int(post_data.get("duration") or 0)
 
             upload_start = time.time()
+            if hasattr(progress_upload, "last_updates"):
+                progress_upload.last_updates.pop(getattr(msg, 'id', 0), None)
             uploaded_turbo = await fast_telethon.fast_upload(
                 app,
                 actual_flac,
@@ -2713,12 +2894,11 @@ async def download_and_send_youtube_audio(event, msg, uid, url):
                     )
                 ],
                 part_size_kb=512,
-                progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
             )
             await msg.delete()
         else:
-            reason = "\n".join(error_log)
-            await msg.edit(f"❌ **Gagal convert ke FLAC!**\nCek log:\n`{reason[-500:]}`")
+            reason = res.get("error") or "Gagal mengambil audio YouTube."
+            await msg.edit(f"❌ **Gagal convert ke FLAC!**\nCek log:\n`{str(reason)[-500:]}`", parse_mode='md')
 
     except Exception as e:
         logger.error(f"[MSC YouTube] Error: {e}", exc_info=True)
@@ -2728,158 +2908,19 @@ async def download_and_send_youtube_audio(event, msg, uid, url):
 
 
 async def search_and_download_soundcloud(query: str, dl_dir: str) -> Dict[str, Any]:
-    """Cari lagu di SoundCloud dan download sebagai MP3 dengan metadata dan thumbnail."""
+    """Cari lagu di SoundCloud dan download sebagai MP3 via aria2c dengan cover art dan metadata."""
     os.makedirs(dl_dir, exist_ok=True)
-    out_tmpl = f"{dl_dir}/%(title)s.%(ext)s"
-    cmd = [
-        "yt-dlp",
-        f"scsearch1:{query}",
-        "--no-playlist", "--newline", "--no-colors",
-        "-N", "8",
-        "-f", "bestaudio[format_id!*=preview]/bestaudio/best",
-        "-x", "--audio-format", "mp3",
-        "--audio-quality", "0",
-        "--embed-thumbnail",
-        "--embed-metadata",
-        "-o", out_tmpl
-    ]
-    try:
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        await asyncio.wait_for(proc.communicate(), timeout=90)
-        mp3_files = glob.glob(f"{dl_dir}/*.mp3")
-        jpg_files = glob.glob(f"{dl_dir}/*.jpg") + glob.glob(f"{dl_dir}/*.png")
-        if mp3_files:
-            audio_path = mp3_files[0]
-            thumb_path = jpg_files[0] if jpg_files else None
-            base_name = os.path.splitext(os.path.basename(audio_path))[0]
-            title = base_name
-            artist = "SoundCloud"
-            if " - " in base_name:
-                parts = base_name.split(" - ", 1)
-                artist, title = parts[0].strip(), parts[1].strip()
-            return {
-                "success": True,
-                "data": {
-                    "downloaded_files": [audio_path],
-                    "thumb": thumb_path,
-                    "title": title,
-                    "artist": artist,
-                    "duration": 0
-                }
-            }
-        return {"success": False, "error": "Tidak ada file MP3 ditemukan dari SoundCloud."}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    sc = SoundCloudScraper(download_dir=dl_dir)
+    return await sc.search_and_download(query)
 
 
 async def search_and_download_youtube(query: str, dl_dir: str, msg=None) -> Dict[str, Any]:
-    """Cari lagu di YouTube (top 1) dan download sebagai FLAC dengan thumbnail dan metadata."""
+    """Cari lagu di YouTube (top 1) dan download sebagai FLAC via aria2c dengan thumbnail dan metadata."""
     os.makedirs(dl_dir, exist_ok=True)
-    out_tmpl = f"{dl_dir}/%(title)s.%(ext)s"
-    yt_args = [
-        "yt-dlp",
-        f"ytsearch1:{query}",
-        "--no-playlist", "--newline", "--no-colors",
-        "-f", "bestaudio/best",
-        "-N", "8", "--http-chunk-size", "10M",
-        "--extract-audio",
-        "--audio-format", "flac",
-        "--audio-quality", "0",
-        "--embed-metadata",
-        "--write-thumbnail",
-        "--write-info-json",
-        "--convert-thumbnails", "jpg",
-        "--parse-metadata", "channel:%(artist)s",
-        "--parse-metadata", "uploader:%(album_artist)s",
-        "--remote-components", "ejs:github",
-        *get_yt_cookies_args(),
-        "-o", out_tmpl
-    ]
-    try:
-        proc = await asyncio.create_subprocess_exec(*yt_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        last_edit_time = 0
-        while True:
-            line = await proc.stdout.readline()
-            if not line: break
-            text_line = line.decode('utf-8', errors='ignore').strip()
-            if msg:
-                percent_match = re.search(r'([\d\.]+)%', text_line)
-                if percent_match:
-                    now = time.time()
-                    if now - last_edit_time > 2.5:
-                        pct = float(percent_match.group(1))
-                        spd_m = re.search(r'at\s+([\d\.]+\w+/s)', text_line)
-                        eta_m = re.search(r'ETA\s+([\d:]+)', text_line)
-                        spd = spd_m.group(1) if spd_m else "-- MB/s"
-                        eta = eta_m.group(1) if eta_m else "--:--"
-                        card = format_progress_status(action="📥 Downloading YouTube Audio...", speed=spd, eta=eta, percent=pct)
-                        try:
-                            await msg.edit(card, buttons=None)
-                            last_edit_time = now
-                        except Exception: pass
-                elif "[ExtractAudio]" in text_line or "[ffmpeg]" in text_line:
-                    now = time.time()
-                    if now - last_edit_time > 3.0:
-                        try:
-                            await msg.edit("⏳ `Download Selesai!`\n\n🎧 **SEKARANG LAGI CONVERT KE FLAC...**", parse_mode='md', buttons=None)
-                            last_edit_time = now
-                        except Exception: pass
-
-        await proc.wait()
-        flac_files = glob.glob(f"{dl_dir}/*.flac")
-        jpg_files = glob.glob(f"{dl_dir}/*.jpg")
-        json_files = glob.glob(f"{dl_dir}/*.info.json")
-        if flac_files:
-            audio_path = flac_files[0]
-            thumb_path = jpg_files[0] if jpg_files else None
-            base_name = os.path.splitext(os.path.basename(audio_path))[0]
-            raw_artist = ""
-            raw_title = ""
-            duration_sec = 0
-            if json_files:
-                try:
-                    with open(json_files[0], "r", encoding="utf-8") as jf:
-                        meta = json.load(jf)
-                        raw_artist = meta.get("artist") or meta.get("creator") or meta.get("uploader") or meta.get("channel") or ""
-                        raw_title = meta.get("track") or meta.get("title") or ""
-                        duration_sec = int(meta.get("duration") or 0)
-                except Exception:
-                    pass
-
-            if not raw_title:
-                raw_title = base_name
-
-            clean_t = re.sub(r'(?i)\s*[\(\[\{]?(?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|audio|video|lyrics|hd|4k|hq|remastered|visualizer)[\)\]\}]?', '', raw_title).strip()
-            clean_t = re.sub(r'[\(\[\{]\s*[\)\]\}]', '', clean_t).strip()
-
-            if " - " in clean_t:
-                parts = clean_t.split(" - ", 1)
-                artist_cand, title_cand = parts[0].strip(), parts[1].strip()
-                if not raw_artist or raw_artist.lower() in ("youtube", "unknown"):
-                    raw_artist = artist_cand
-                clean_t = title_cand
-            elif " – " in clean_t:
-                parts = clean_t.split(" – ", 1)
-                artist_cand, title_cand = parts[0].strip(), parts[1].strip()
-                if not raw_artist or raw_artist.lower() in ("youtube", "unknown"):
-                    raw_artist = artist_cand
-                clean_t = title_cand
-
-            artist_clean = raw_artist.strip() or "YouTube Artist"
-            title_clean = clean_t.strip() or base_name
-            return {
-                "success": True,
-                "data": {
-                    "downloaded_files": [audio_path],
-                    "thumb": thumb_path,
-                    "title": title_clean,
-                    "artist": artist_clean,
-                    "duration": duration_sec
-                }
-            }
-        return {"success": False, "error": "Gagal mengunduh audio dari YouTube."}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+    yt_cookie = f"{DBBOT}cookies/cookies.txt"
+    sc = YouTubeScraper(download_dir=dl_dir, cookie_file=yt_cookie if os.path.exists(yt_cookie) else None)
+    cb = _make_msc_audio_progress_cb(msg) if msg else None
+    return await sc.download_audio_fast(f"ytsearch1:{query}", out_dir=dl_dir, audio_format="flac", progress_callback=cb)
 
 
 async def execute_music_download_with_fallback(msg, uid: int, query: str, start_platform: str = "spotify"):
@@ -3033,7 +3074,7 @@ async def execute_music_download_with_fallback(msg, uid: int, query: str, start_
         shutil.rmtree(dl_dir, ignore_errors=True)
 
 
-@app.on(events.NewMessage(pattern=r"^[/!]msc(?:@\w+)?(?:\s+(.*))?$"))
+@app.on(events.NewMessage(pattern=cmd_pat("msc", r"(?:\s+([\s\S]*))?")))
 async def cmd_music(event):
     uid = event.sender_id
     raw_arg = (event.pattern_match.group(1) or "").strip()
@@ -3177,9 +3218,12 @@ async def cmd_music(event):
     )
 
 async def process_music_search(event, msg, uid, query):
+    from scrapers.youtube import _find_js_runtime
+    js_rt = _find_js_runtime()
     yt_args = [
         "yt-dlp", f"ytsearch10:{query}", "--flat-playlist", "--dump-json", "--ignore-errors",
         "--remote-components", "ejs:github",
+        *(["--js-runtimes", js_rt] if js_rt else []),
         *get_yt_cookies_args()
     ]
     
@@ -3308,119 +3352,42 @@ async def cb_dlmusic(event):
         if not os.path.exists(dl_dir): os.makedirs(dl_dir, exist_ok=True)
 
         msg = await event.get_message()
-        await msg.edit("⏳ `STARTING DOWNLOADING...`", parse_mode='md', buttons=None)
+        await msg.edit(
+            format_progress_status(action="📥 Downloading Audio...", speed="-- MB/s", eta="--:--", percent=0.0),
+            buttons=None,
+        )
 
-        yt_args = [
-            "yt-dlp",
-            "--no-playlist", "--newline", "--no-colors", 
-            "--extract-audio",
-            "--audio-format", "flac",
-            "--audio-quality", "0", 
-            "--embed-metadata",                 
-            "--write-thumbnail",                
-            "--write-info-json",
-            "--convert-thumbnails", "jpg",
-            "--parse-metadata", "channel:%(artist)s", 
-            "--parse-metadata", "uploader:%(album_artist)s", 
-            "--remote-components", "ejs:github",
-            *get_yt_cookies_args(),
-            "-o", f"{dl_dir}/%(title)s.%(ext)s", 
-            url
-        ]
+        yt_cookie = f"{DBBOT}cookies/cookies.txt"
+        sc = YouTubeScraper(download_dir=dl_dir, cookie_file=yt_cookie if os.path.exists(yt_cookie) else None)
+        res = await sc.download_audio_fast(
+            url,
+            out_dir=dl_dir,
+            audio_format="flac",
+            progress_callback=_make_msc_audio_progress_cb(msg, action_dl="📥 Downloading Audio..."),
+        )
 
-        process = await asyncio.create_subprocess_exec(*yt_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        last_edit_time = 0
-        error_log = []
-
-        while True:
-            line = await process.stdout.readline()
-            if not line: break
-            text_line = line.decode('utf-8', errors='ignore').strip()
-            
-            if text_line: error_log.append(text_line)
-            if len(error_log) > 10: error_log.pop(0)
-            
-            percent_match = re.search(r'([\d\.]+)%', text_line)
-            if percent_match:
-                now = time.time()
-                if now - last_edit_time > 2.5: 
-                    pct = float(percent_match.group(1))
-                    spd_m = re.search(r'at\s+([\d\.]+\w+/s)', text_line)
-                    eta_m = re.search(r'ETA\s+([\d:]+)', text_line)
-                    spd = spd_m.group(1) if spd_m else "-- MB/s"
-                    eta = eta_m.group(1) if eta_m else "--:--"
-                    card = format_progress_status(action="📥 Downloading Audio...", speed=spd, eta=eta, percent=pct)
-                    try:
-                        await msg.edit(card, buttons=None)
-                        last_edit_time = now
-                    except: pass
-            
-            elif "[ExtractAudio]" in text_line or "[ffmpeg]" in text_line:
-                now = time.time()
-                if now - last_edit_time > 3.0:
-                    try:
-                        await msg.edit("⏳ `Download Selesai!`\n\n🎧 **SEKARANG LAGI CONVERT KE FLAC...**", parse_mode='md', buttons=None)
-                        last_edit_time = now
-                    except: pass
-
-        await process.wait()
-
-        flac_files = glob.glob(f"{dl_dir}/*.flac")
-        jpg_files = glob.glob(f"{dl_dir}/*.jpg")
-        json_files = glob.glob(f"{dl_dir}/*.info.json")
-        
-        if flac_files:
-            actual_flac = flac_files[0]
-            actual_thumb = jpg_files[0] if jpg_files else None
+        if res.get("success") and res.get("data", {}).get("downloaded_files"):
+            post_data = res["data"]
+            actual_flac = post_data["downloaded_files"][0]
+            actual_thumb = post_data.get("thumb")
+            if actual_thumb and not os.path.exists(actual_thumb):
+                actual_thumb = None
             msg.last_edit = 0
-            
+
             data_pencarian = user_searches.get(uid, {}).get("results", [])
             info_lagu = next((lagu for lagu in data_pencarian if lagu["id"] == video_id), None)
             artis_tele = info_lagu["uploader"] if info_lagu else "YouTube"
             judul_tele = info_lagu["title"] if info_lagu else "Unknown Title"
             dur_sec = info_lagu.get("duration_sec", 0) if info_lagu else 0
 
-            raw_artist = ""
-            raw_title = ""
-            duration_sec = 0
-            if json_files:
-                try:
-                    with open(json_files[0], "r", encoding="utf-8") as jf:
-                        meta = json.load(jf)
-                        raw_artist = meta.get("artist") or meta.get("creator") or meta.get("uploader") or meta.get("channel") or ""
-                        raw_title = meta.get("track") or meta.get("title") or ""
-                        duration_sec = int(meta.get("duration") or 0)
-                except Exception:
-                    pass
-
-            if not raw_title:
-                raw_title = judul_tele
-            if not raw_artist:
-                raw_artist = artis_tele
-
-            clean_t = re.sub(r'(?i)\s*[\(\[\{]?(?:official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|audio|video|lyrics|hd|4k|hq|remastered|visualizer)[\)\]\}]?', '', raw_title).strip()
-            clean_t = re.sub(r'[\(\[\{]\s*[\)\]\}]', '', clean_t).strip()
-
-            if " - " in clean_t:
-                parts = clean_t.split(" - ", 1)
-                artist_cand, title_cand = parts[0].strip(), parts[1].strip()
-                if not raw_artist or raw_artist.lower() in ("youtube", "unknown"):
-                    raw_artist = artist_cand
-                clean_t = title_cand
-            elif " – " in clean_t:
-                parts = clean_t.split(" – ", 1)
-                artist_cand, title_cand = parts[0].strip(), parts[1].strip()
-                if not raw_artist or raw_artist.lower() in ("youtube", "unknown"):
-                    raw_artist = artist_cand
-                clean_t = title_cand
-
-            artist_clean = raw_artist.strip() or "YouTube Artist"
-            title_clean = clean_t.strip() or judul_tele
-            if not duration_sec and dur_sec:
-                duration_sec = dur_sec
+            title_clean = post_data.get("title") or judul_tele
+            artist_clean = post_data.get("artist") or artis_tele
+            duration_sec = int(post_data.get("duration") or dur_sec or 0)
 
             upload_start = time.time()
-            
+            if hasattr(progress_upload, "last_updates"):
+                progress_upload.last_updates.pop(getattr(msg, 'id', 0), None)
+
             uploaded_audio_turbo = await fast_telethon.fast_upload(
                 app,
                 actual_flac,
@@ -3428,11 +3395,11 @@ async def cb_dlmusic(event):
             )
 
             caption_final = f"🎵 <b>{html.escape(title_clean)}</b>\n👤 <b>@{html.escape(artist_clean)}</b>\n\nDownloaded via /msc (YouTube) @Plendes_bot"
-            
+
             await app.send_file(
                 msg.chat_id,
                 file=uploaded_audio_turbo,
-                thumb=actual_thumb,         
+                thumb=actual_thumb,
                 caption=caption_final,
                 parse_mode='html',
                 buttons=None,
@@ -3440,12 +3407,11 @@ async def cb_dlmusic(event):
                     DocumentAttributeAudio(duration=duration_sec, title=title_clean, performer=artist_clean)
                 ],
                 part_size_kb=512,
-                progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
             )
             await msg.delete()
         else:
-            reason = "\n".join(error_log)
-            await msg.edit(f"❌ **Gagal convert ke FLAC!**\nCek log ini:\n`{reason[-500:]}`")
+            reason = res.get("error") or "Gagal mengunduh audio YouTube."
+            await msg.edit(f"❌ **Gagal convert ke FLAC!**\nCek log ini:\n`{str(reason)[-500:]}`", parse_mode='md')
 
     except Exception as e:
         logger.error(f"Error Sistem Music: {e}", exc_info=True)
@@ -3531,10 +3497,14 @@ async def universal_downloader_handler(event):
     bot_username = (me.username or "plendes_bot").lower()
     first_token = words[0].lower()
 
-    # 1. Jika pesan memanggil bot lain secara spesifik (@other_bot), jangan bajak request-nya
+    # 1. Jika pesan memanggil bot lain secara spesifik (@other_bot atau /cmd@other_bot), jangan bajak request-nya
     if first_token.startswith('@'):
         mentioned = first_token.lstrip('@').split(':')[0]
         if mentioned != bot_username:
+            return
+    if '@' in first_token and any(first_token.startswith(p) for p in _DL_PREFIX_CHARS):
+        target_bot = first_token.split('@', 1)[1].split(':')[0]
+        if target_bot and target_bot != bot_username:
             return
 
     # Bersihkan prefix simbol dan postfix @bot
@@ -3589,7 +3559,7 @@ async def universal_downloader_handler(event):
     # Cek izin grup untuk downloader (HANYA setelah dipastikan ada link media yang didukung!)
     if event.is_group:
         special_users = load_db(DB_SPECIAL, default_type=list)
-        is_owner = (uid == OWNER_ID)
+        is_owner = is_owner_user(uid)
         is_special = (uid in special_users)
         if not (is_owner or is_special):
             allowed, reason = check_group_permission(event.chat_id, "downloader")
@@ -4546,10 +4516,10 @@ async def universal_downloader_handler(event):
                     continue
 
                 post_data = result["data"]
-                user_sc = html.escape(post_data.get('username') or 'SoundCloud Artist')
+                raw_user_sc = post_data.get('username') or 'SoundCloud Artist'
                 title_line = post_data.get('caption', '').splitlines()[0] if post_data.get('caption') else 'SoundCloud Track'
-                clean_title = html.escape(title_line.replace('🎵', '').strip())
-                caption_final = f"🎵 <b>{clean_title}</b>\n👤 <b>@{user_sc}</b>\n\nDownloaded By @Plendes_bot"
+                raw_title_sc = title_line.replace('🎵', '').strip() or 'SoundCloud Track'
+                caption_final = f"🎵 <b>{html.escape(raw_title_sc)}</b>\n👤 <b>@{html.escape(raw_user_sc)}</b>\n\nDownloaded By @Plendes_bot"
 
                 sc_files = post_data.get("downloaded_files") or []
                 if not sc_files:
@@ -4559,21 +4529,33 @@ async def universal_downloader_handler(event):
                 try:
                     upload_start = time.time()
                     audio_file = sc_files[0]
+                    thumb_file = post_data.get("thumb") or post_data.get("user_pic")
+                    if thumb_file and not os.path.exists(thumb_file):
+                        thumb_file = None
                     duration_sec = int(post_data.get('duration') or 0)
+                    uploaded_sc = await fast_telethon.fast_upload(
+                        app,
+                        audio_file,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
                     sent_msg = await app.send_file(
                         event.chat_id,
-                        file=audio_file,
+                        file=uploaded_sc,
+                        thumb=thumb_file,
                         caption=caption_final,
                         parse_mode='html',
                         attributes=[
                             DocumentAttributeAudio(
                                 duration=duration_sec,
-                                title=clean_title,
-                                performer=user_sc
+                                title=raw_title_sc,
+                                performer=raw_user_sc
                             )
                         ],
-                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
                     )
+                    for tmp_p in (audio_file, thumb_file):
+                        if tmp_p and os.path.exists(tmp_p):
+                            try: os.remove(tmp_p)
+                            except OSError: pass
 
                     if sent_msg:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -4617,9 +4599,9 @@ async def universal_downloader_handler(event):
                     continue
 
                 post_data = result["data"]
-                title_spot = html.escape(post_data.get('title') or 'Spotify Track')
-                artist_spot = html.escape(post_data.get('artist') or 'Spotify Artist')
-                caption_final = f"🎵 <b>{title_spot}</b>\n👤 <b>@{artist_spot}</b>\n\nDownloaded By @Plendes_bot"
+                raw_title_spot = post_data.get('title') or 'Spotify Track'
+                raw_artist_spot = post_data.get('artist') or 'Spotify Artist'
+                caption_final = f"🎵 <b>{html.escape(raw_title_spot)}</b>\n👤 <b>@{html.escape(raw_artist_spot)}</b>\n\nDownloaded By @Plendes_bot"
 
                 sp_files = post_data.get("downloaded_files") or []
                 if not sp_files:
@@ -4629,21 +4611,33 @@ async def universal_downloader_handler(event):
                 try:
                     upload_start = time.time()
                     audio_file = sp_files[0]
+                    thumb_file = post_data.get("thumb") or post_data.get("user_pic")
+                    if thumb_file and not os.path.exists(thumb_file):
+                        thumb_file = None
                     duration_sec = int(post_data.get('duration') or 0)
+                    uploaded_sp = await fast_telethon.fast_upload(
+                        app,
+                        audio_file,
+                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
+                    )
                     sent_msg = await app.send_file(
                         event.chat_id,
-                        file=audio_file,
+                        file=uploaded_sp,
+                        thumb=thumb_file,
                         caption=caption_final,
                         parse_mode='html',
                         attributes=[
                             DocumentAttributeAudio(
                                 duration=duration_sec,
-                                title=title_spot,
-                                performer=artist_spot
+                                title=raw_title_spot,
+                                performer=raw_artist_spot
                             )
                         ],
-                        progress_callback=lambda c, t: progress_upload(c, t, status_msg, upload_start)
                     )
+                    for tmp_p in (audio_file, thumb_file):
+                        if tmp_p and os.path.exists(tmp_p):
+                            try: os.remove(tmp_p)
+                            except OSError: pass
 
                     if sent_msg:
                         cache_db = load_db(DB_CACHE_DOWNLOAD)
@@ -4939,8 +4933,84 @@ async def universal_downloader_handler(event):
         if os.path.exists(download_folder):
             shutil.rmtree(download_folder, ignore_errors=True)
 
+async def _synthesize_gemini_tts_ogg(text: str, out_ogg: str, is_female: bool = False) -> Optional[int]:
+    """Generate natural voice note via Gemini 3.x TTS -> ffmpeg Opus OGG. Returns duration in seconds."""
+    keys = [k for k in GEMINI_KEYS if k and k.strip()]
+    if not keys:
+        return None
+    voice_name = "Aoede" if is_female else "Puck"
+    tts_models = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview")
+    payload = {
+        "contents": [{"parts": [{"text": text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": voice_name}
+                }
+            }
+        }
+    }
+    raw_audio = None
+    mime_type = ""
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model in tts_models:
+            for key in keys:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+                try:
+                    async with session.post(url, json=payload) as resp:
+                        if resp.status != 200:
+                            continue
+                        data = await resp.json()
+                        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                        aud_part = next((p for p in parts if "inlineData" in p), None)
+                        if aud_part and aud_part["inlineData"].get("data"):
+                            raw_audio = base64.b64decode(aud_part["inlineData"]["data"])
+                            mime_type = (aud_part["inlineData"].get("mimeType") or "").lower()
+                            break
+                except Exception as e:
+                    logger.warning(f"[GeminiTTS] {model} error: {e}")
+            if raw_audio:
+                break
+
+    if not raw_audio:
+        return None
+
+    tmp_in = out_ogg + (".pcm" if "pcm" in mime_type or "l16" in mime_type else ".wav")
+    try:
+        with open(tmp_in, "wb") as f:
+            f.write(raw_audio)
+        if tmp_in.endswith(".pcm"):
+            cmd = ["ffmpeg", "-y", "-f", "s16le", "-ar", "24000", "-ac", "1", "-i", tmp_in, "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "voip", out_ogg]
+        else:
+            cmd = ["ffmpeg", "-y", "-i", tmp_in, "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "voip", out_ogg]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0 or not os.path.exists(out_ogg):
+            logger.warning(f"[GeminiTTS] ffmpeg failed: {stderr.decode(errors='ignore')[:200]}")
+            return None
+        # Probe duration
+        dur = 0
+        try:
+            p2 = await asyncio.create_subprocess_exec(
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", out_ogg,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            out_d, _ = await p2.communicate()
+            dur = max(1, int(round(float(out_d.decode().strip()))))
+        except Exception:
+            dur = 3
+        return dur
+    finally:
+        if os.path.exists(tmp_in):
+            try: os.remove(tmp_in)
+            except Exception: pass
+
+
 # --- [ AI HANDLERS ] ---
-@app.on(events.NewMessage(pattern=r"^[/!]aigv(?:@Plendes_bot)?(?:\s+(.*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("aigv", r"(?:\s+([\s\S]*))?")))
 async def aigv_handler(event):
     uid = str(event.sender_id)
     prompt = event.pattern_match.group(1)
@@ -4958,22 +5028,29 @@ async def aigv_handler(event):
     voice_instruction = f"{CORE_PERSONA}\n\nKEPRIBADIAN KAMU: {custom_style}.\nPENTING: Jawaban ini akan diubah jadi Suara (Voice Note). JAWAB MURNI TEKS LISAN. DILARANG KERAS MENGGUNAKAN EMOJI, BINTANG (*), HASHTAG, ATAU SIMBOL APAPUN. Tulis layaknya naskah orang lagi ngomong langsung."
 
     file_uri, uploaded_file_name, uploaded_key = None, None, None
+    file_name = os.path.join(DBBOT, f"voice_{event.id}.ogg")
     try:
         if local_file:
             file_uri, uploaded_file_name, uploaded_key = await upload_to_gemini_file_api(local_file, mime_type)
 
         style_lower = custom_style.lower()
-        voice_model = "id-ID-GadisNeural" if any(k in style_lower for k in ["cewek", "wanita", "perempuan", "gadis", "imut", "cantik", "mama"]) else "id-ID-ArdiNeural"
+        is_explicit_male = any(k in style_lower for k in ["gavin", "cowok", "cowo", "pria", "laki", "bro", "maskulin", "abg cowo", "mas"])
+        is_female = (not is_explicit_male) and any(k in style_lower for k in ["alya", "cewek", "cewe", "wanita", "perempuan", "gadis", "imut", "imoet", "cantik", "mama", "waifu", "wibu"])
+        voice_model = "id-ID-GadisNeural" if is_female else "id-ID-ArdiNeural"
 
         response = await call_gemini([{"role": "user", "parts": [{"text": prompt}]}], voice_instruction, image_b64=image_b64, mime_type=mime_type, file_uri=file_uri)
         clean_res = clean_for_voice(response)
-        
-        file_name = os.path.join(DBBOT, f"voice_{event.id}.ogg")
-        communicate = edge_tts.Communicate(clean_res, voice_model, rate="+15%") 
-        await communicate.save(file_name)
-        
+
+        # Primary: Gemini 3.x native TTS -> Opus OGG; Fallback: edge-tts
+        dur_sec = await _synthesize_gemini_tts_ogg(clean_res, file_name, is_female=is_female)
+        if dur_sec is None:
+            communicate = edge_tts.Communicate(clean_res, voice_model, rate="+15%")
+            await communicate.save(file_name)
+            dur_sec = 0
+
         from telethon.tl.types import DocumentAttributeAudio
-        await app.send_file(event.chat_id, file=file_name, voice_note=True)
+        attrs = [DocumentAttributeAudio(duration=dur_sec, voice=True)] if dur_sec > 0 else None
+        await app.send_file(event.chat_id, file=file_name, voice_note=True, attributes=attrs)
         await msg.delete()
         if os.path.exists(file_name):
             os.remove(file_name)
@@ -4984,6 +5061,9 @@ async def aigv_handler(event):
         try: await msg.edit(f"❌ Error Voice: `{str(e)[:100]}`")
         except: pass
     finally:
+        if os.path.exists(file_name):
+            try: os.remove(file_name)
+            except Exception: pass
         if local_file and os.path.exists(local_file):
             try: os.remove(local_file)
             except Exception: pass
@@ -5031,7 +5111,7 @@ async def _build_ai_system_prompt(event, uid: str, prompt: str, reply_msg=None) 
 
 #--- [ GEMINI HANDLER ] ---
 
-@app.on(events.NewMessage(pattern=r"^[/!]aigm(?:\s+(.*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("aigm", r"(?:\s+([\s\S]*))?")))
 async def cmd_aigm(event):
     prompt = event.pattern_match.group(1)
     prompt = prompt.strip() if prompt else ""
@@ -5303,7 +5383,7 @@ async def ai_simple_reply(event):
                 asyncio.create_task(delete_gemini_file(uploaded_file_name, uploaded_key))
 
 #--- [ ASUPAN ] ---
-@app.on(events.NewMessage(pattern=r"^[/!]asupopt"))
+@app.on(events.NewMessage(pattern=cmd_pat("asupopt")))
 async def cmd_asupopt(event):
     uid = event.sender_id
     db = load_db(DB_ASUPAN)
@@ -5350,7 +5430,121 @@ async def cb_set_asupan(event):
         await event.edit(text, buttons=buttons, parse_mode='md')
     except: pass
 
-@app.on(events.NewMessage(pattern=r"^[/!]asupan(?:\s+(.*))?"))
+NEKOS_BEST_CATS = {
+    "waifu", "neko", "kitsune", "husbando", "hug", "kiss", "pat", "wink",
+    "blush", "smile", "happy", "dance", "wave", "cuddle", "poke", "slap",
+    "smug", "cry", "laugh", "baka", "bored", "facepalm", "highfive", "nod",
+    "nom", "pout", "shrug", "sleep", "stare", "think", "thumbsup", "tickle", "yeet"
+}
+
+
+async def _fetch_asupan_candidates(tag: str, count: int = 5) -> List[dict]:
+    """Fetch clean asupan items from reliable public APIs (nekos.best for waifu/anime, meme-api.com for memes/subreddits)."""
+    t = tag.strip().lower()
+    items: List[dict] = []
+    timeout = aiohttp.ClientTimeout(total=12)
+    headers = {"User-Agent": "PlendesBot/2.0"}
+
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        # 1. Anime / Waifu categories via nekos.best (HD Pixiv art & anime GIFs)
+        cat = "waifu" if t in ("anime", "waifu", "wibu") else t
+        if cat in NEKOS_BEST_CATS:
+            try:
+                async with session.get(f"https://nekos.best/api/v2/{cat}?amount={min(10, max(1, count))}") as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for r in data.get("results", []):
+                            media_url = r.get("url")
+                            if not media_url:
+                                continue
+                            author = r.get("artist_name") or r.get("anime_name") or "nekos.best"
+                            src = r.get("source_url") or r.get("artist_href") or ""
+                            caption = f"Source: {src}" if src else f"Anime: {author}"
+                            items.append({
+                                "media_url": media_url,
+                                "author": author,
+                                "caption": caption,
+                                "source_label": "nekos.best",
+                                "meta_line": f"🎨 <b>Artist/Anime:</b> {html.escape(author)}",
+                                "is_gif": media_url.lower().endswith(".gif"),
+                            })
+            except Exception as e:
+                logger.warning(f"[Asupan] nekos.best error: {e}")
+            if items:
+                return items
+
+        # 2. Memes & custom subreddits via meme-api.com
+        sub_map = {
+            "meme": random.choice(["memes", "wholesomememes", "dankmemes"]),
+            "memes": "memes",
+            "funny": "memes",
+            "lucu": "indonesia",
+            "animeme": "animemes",
+            "animemes": "animemes",
+        }
+        if t.startswith("r/"):
+            sub = t[2:].strip("/")
+        else:
+            sub = sub_map.get(t, re.sub(r"[^a-z0-9_]", "", t) or "memes")
+
+        for try_sub in ([sub] if sub == "memes" else [sub, "memes"]):
+            try:
+                async with session.get(f"https://meme-api.com/gimme/{try_sub}/{min(10, max(1, count))}") as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        memes = data.get("memes") or ([data] if data.get("url") else [])
+                        for m in memes:
+                            media_url = m.get("url")
+                            if not media_url or m.get("nsfw"):
+                                continue
+                            author = m.get("author") or "reddit_user"
+                            title = m.get("title") or "Reddit Meme"
+                            ups = m.get("ups", 0)
+                            sub_name = m.get("subreddit") or try_sub
+                            items.append({
+                                "media_url": media_url,
+                                "author": author,
+                                "caption": title,
+                                "source_label": f"r/{sub_name}",
+                                "meta_line": f"👤 <b>u/{html.escape(author)}</b> • 👍 {ups:,}",
+                                "is_gif": media_url.lower().endswith(".gif"),
+                            })
+                        if items:
+                            break
+            except Exception as e:
+                logger.warning(f"[Asupan] meme-api error ({try_sub}): {e}")
+
+    return items
+
+
+async def _download_asupan_item(cand: dict, download_folder: str) -> Optional[dict]:
+    """Download media file for an asupan candidate into download_folder."""
+    url = cand.get("media_url")
+    if not url:
+        return None
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4"):
+        ext = ".jpg"
+    fname = os.path.join(download_folder, f"asupan_{int(time.time()*1000)}_{random.randint(100,999)}{ext}")
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), headers={"User-Agent": "PlendesBot/2.0"}) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return None
+                raw = await resp.read()
+                if len(raw) < 1024:
+                    return None
+                with open(fname, "wb") as f:
+                    f.write(raw)
+        item = dict(cand)
+        item["file"] = fname
+        return item
+    except Exception as e:
+        logger.warning(f"[Asupan] Download item error ({url}): {e}")
+        return None
+
+
+@app.on(events.NewMessage(pattern=cmd_pat("asupan", r"(?:\s+([\s\S]*))?")))
 async def cmd_asupan(event):
     uid = event.sender_id
     query = event.pattern_match.group(1)
@@ -5382,158 +5576,101 @@ async def cmd_asupan(event):
     }
     ASUPAN_SESSIONS[uid] = session
 
-    status_msg = await event.reply(f"⏳ `Menyelami Reddit nyari asupan video ({tag})...`", parse_mode='md')
+    status_msg = await event.reply(f"⏳ `Nyari asupan ({tag})...`", parse_mode='md')
 
     try:
-        candidates = await RedditScraper.search_video_posts(tag, limit=35)
+        candidates = await _fetch_asupan_candidates(tag, count=6)
         if not candidates:
-            await status_msg.edit(f"❌ Tidak ditemukan video Reddit untuk tag `{tag}`. Coba tag/keyword lain ya Ngab!", parse_mode='md')
+            await status_msg.edit(f"❌ Tidak ditemukan asupan untuk tag `{tag}`. Coba `waifu`, `neko`, `meme`, atau `animemes` ya!", parse_mode='md')
             return
 
-        session["candidate_posts"] = candidates
-
         first_item = None
-        probe_targets = candidates[:3]
-        for t in probe_targets:
-            session["seen_urls"].add(t['url'])
-
-        probe_tasks = [_download_and_preupload_one(t, download_folder) for t in probe_targets]
-        for coro in asyncio.as_completed(probe_tasks):
-            res_item = await coro
-            if res_item:
-                first_item = res_item
+        for cand in candidates:
+            if cand["media_url"] in session["seen_urls"]:
+                continue
+            session["seen_urls"].add(cand["media_url"])
+            dl = await _download_asupan_item(cand, download_folder)
+            if dl:
+                first_item = dl
                 session["queue"].append(first_item)
                 break
 
         if not first_item:
-            await status_msg.edit(f"❌ Gagal memuat video pertama untuk tag `{tag}`. Coba lagi beberapa saat lagi ya Ngab!", parse_mode='md')
+            await status_msg.edit(f"❌ Gagal memuat media untuk tag `{tag}`. Coba lagi sebentar ya!", parse_mode='md')
             return
 
-        total_display = 5
+        # Pre-queue remaining candidates in background
+        rem = [c for c in candidates if c["media_url"] not in session["seen_urls"]]
+        session["candidate_posts"] = rem
+
+        total_display = max(5, len(candidates))
         caption_text = (
-            f"✨ <b>Asupan Reddit {tag.capitalize()}</b> [1/{total_display}]\n\n"
-            f"👤 <b>u/{html.escape(first_item['author'])}</b>\n"
-            f"<blockquote expandable>{html.escape(first_item['caption'][:500])}</blockquote>\n\n"
-            f"💬 {first_item['reply_count']} Comments\n"
-            f"Downloaded By @Plendes_bot"
+            f"✨ <b>Asupan {html.escape(tag.capitalize())}</b> [1/{total_display}]\n\n"
+            f"{first_item['meta_line']}\n"
+            f"<blockquote expandable>{html.escape(first_item['caption'][:400])}</blockquote>\n\n"
+            f"📡 Source: {html.escape(first_item['source_label'])} • @Plendes_bot"
         )
         buttons = [
             [Button.inline("⏭️ Next", data=f"asupan_next_{uid}".encode('utf-8'))]
         ]
 
-        file_payload = first_item.get("uploaded_handle") or first_item["file"]
         sent_msg = await app.send_file(
             event.chat_id,
-            file=file_payload,
+            file=first_item["file"],
             caption=caption_text,
             parse_mode='html',
             buttons=buttons,
-            supports_streaming=True
+            supports_streaming=True,
+            force_document=False
         )
         session["last_msg_id"] = sent_msg.id
         await status_msg.delete()
+        try:
+            if os.path.exists(first_item["file"]):
+                os.remove(first_item["file"])
+        except Exception:
+            pass
 
         asyncio.create_task(fetch_asupan_batch(uid, tag, session, count=4))
 
     except Exception as e:
-        logger.error(f"Error asupan Reddit: {e}", exc_info=True)
-        await status_msg.edit(f"❌ Error nyari asupan: {str(e)[:50]}")
-
-
-async def _download_and_preupload_one(cand: dict, download_folder: str) -> Optional[dict]:
-    """
-    Unduh video Reddit dan langsung pre-upload ke server Telegram di background.
-    """
-    reddit_scraper = RedditScraper(download_dir=download_folder)
-    try:
-        res = await reddit_scraper.download_post(cand['url'])
-        if not res.get("success"):
-            return None
-        data = res.get("data", {})
-        files = data.get("downloaded_files") or []
-        vid_files = [f for f in files if f.lower().endswith(('.mp4', '.mkv', '.webm')) and os.path.exists(f) and os.path.getsize(f) > 1024]
-        if not vid_files and files:
-            vid_files = [f for f in files if os.path.exists(f) and os.path.getsize(f) > 1024]
-
-        if not vid_files:
-            return None
-
-        local_file = vid_files[0]
-        uploaded_handle = None
-        try:
-            uploaded_handle = await fast_telethon.fast_upload(app, local_file, workers=8)
-            try:
-                os.remove(local_file)
-            except Exception:
-                pass
-        except Exception as up_err:
-            logger.warning(f"[Asupan] Pre-upload failed, keeping local file: {up_err}")
-
-        return {
-            "url": cand['url'],
-            "file": local_file,
-            "uploaded_handle": uploaded_handle,
-            "author": data.get("username") or "reddit_user",
-            "caption": data.get("caption") or cand.get("title") or "",
-            "like_count": data.get("like_count", 0),
-            "reply_count": data.get("reply_count", 0)
-        }
-    except Exception as e:
-        logger.error(f"[Asupan] Gagal proses kandidat {cand.get('url')}: {e}")
-        return None
+        logger.error(f"Error asupan: {e}", exc_info=True)
+        await status_msg.edit(f"❌ Error nyari asupan: {str(e)[:80]}")
 
 
 async def fetch_asupan_batch(uid: int, tag: str, session: dict, count: int = 4) -> int:
-    """
-    Mengunduh dan pre-upload batch video Reddit secara paralel di background.
-    """
+    """Pre-download next batch of asupan items in background."""
     if session.get("is_fetching"):
         return 0
     session["is_fetching"] = True
+    try:
+        download_folder = session.get("download_folder")
+        if not download_folder:
+            download_folder = f"{DBBOT}downloads/asupan_{uid}_{int(time.time())}"
+            session["download_folder"] = download_folder
+        os.makedirs(download_folder, exist_ok=True)
 
-    download_folder = session.get("download_folder")
-    if not download_folder:
-        download_folder = f"{DBBOT}downloads/asupan_{uid}_{int(time.time())}"
-        session["download_folder"] = download_folder
-    os.makedirs(download_folder, exist_ok=True)
+        seen = session.setdefault("seen_urls", set())
+        pool = [c for c in session.get("candidate_posts", []) if c["media_url"] not in seen]
+        if len(pool) < count:
+            fresh = await _fetch_asupan_candidates(tag, count=count + 3)
+            pool.extend([c for c in fresh if c["media_url"] not in seen])
+            session["candidate_posts"] = pool
 
-    seen = session.setdefault("seen_urls", set())
-
-    video_posts = session.get("candidate_posts", [])
-    unseen = [p for p in video_posts if p['url'] not in seen]
-    if not video_posts or len(unseen) < count:
-        new_candidates = await RedditScraper.search_video_posts(tag, limit=35)
-        if new_candidates:
-            session["candidate_posts"] = new_candidates
-            video_posts = new_candidates
-            unseen = [p for p in video_posts if p['url'] not in seen]
-
-    if not video_posts:
+        added = 0
+        for cand in pool[:count + 2]:
+            if cand["media_url"] in seen:
+                continue
+            seen.add(cand["media_url"])
+            item = await _download_asupan_item(cand, download_folder)
+            if item:
+                session["queue"].append(item)
+                added += 1
+                if added >= count:
+                    break
+        return added
+    finally:
         session["is_fetching"] = False
-        return 0
-
-    if len(unseen) < count:
-        seen.clear()
-        unseen = list(video_posts)
-
-    random.shuffle(unseen)
-    targets = unseen[:count + 3]
-    for t in targets:
-        seen.add(t['url'])
-
-    added = 0
-
-    tasks = [_download_and_preupload_one(t, download_folder) for t in targets]
-    for coro in asyncio.as_completed(tasks):
-        item = await coro
-        if item:
-            session["queue"].append(item)
-            added += 1
-            if added >= count:
-                break
-
-    session["is_fetching"] = False
-    return added
 
 
 @app.on(events.CallbackQuery(pattern=rb"^asupan_next_(\d+)"))
@@ -5548,59 +5685,51 @@ async def cb_asupan_next(event):
 
     now = time.time()
     elapsed = now - session.get("last_next_time", 0)
-    if elapsed < 5.0:
-        remaining = int(5.0 - elapsed) + 1
+    if elapsed < 3.0:
+        remaining = int(3.0 - elapsed) + 1
         return await event.answer(f"⏳ Sabar Ngab, cooldown {remaining} detik lagi...", alert=True)
 
     session["last_next_time"] = now
     session["next_count"] = session.get("next_count", 0) + 1
 
-    if (session["next_count"] % 4 == 0 or len(session["queue"]) - session["current_idx"] <= 2) and not session.get("is_fetching"):
-        logger.info(f"[Asupan] Pre-fetching 5 more videos in background for user {owner_uid}...")
-        asyncio.create_task(fetch_asupan_batch(owner_uid, session["tag"], session, count=5))
+    if len(session["queue"]) - session["current_idx"] <= 2 and not session.get("is_fetching"):
+        asyncio.create_task(fetch_asupan_batch(owner_uid, session["tag"], session, count=4))
 
     next_idx = session["current_idx"] + 1
-
     if next_idx >= len(session["queue"]):
         if session.get("is_fetching"):
-            await event.answer("⏳ Menyiapkan video berikutnya, tunggu sebentar...", alert=False)
+            await event.answer("⏳ Menyiapkan asupan berikutnya...", alert=False)
             for _ in range(12):
                 await asyncio.sleep(0.5)
                 if next_idx < len(session["queue"]):
                     break
-
         if next_idx >= len(session["queue"]):
-            return await event.answer("⚠️ Video di antrean habis! Ketik /asupan lagi ya.", alert=True)
+            await fetch_asupan_batch(owner_uid, session["tag"], session, count=3)
+        if next_idx >= len(session["queue"]):
+            return await event.answer("⚠️ Antrean asupan habis! Ketik /asupan lagi ya.", alert=True)
 
     session["current_idx"] = next_idx
     item = session["queue"][next_idx]
     total_display = max(5, len(session["queue"]))
 
     caption_text = (
-        f"✨ <b>Asupan Reddit {session['tag'].capitalize()}</b> [{next_idx + 1}/{total_display}]\n\n"
-        f"👤 <b>u/{html.escape(item['author'])}</b>\n"
-        f"<blockquote expandable>{html.escape(item['caption'][:500])}</blockquote>\n\n"
-        f"💬 {item['reply_count']} Comments\n"
-        f"Downloaded By @Plendes_bot"
+        f"✨ <b>Asupan {html.escape(session['tag'].capitalize())}</b> [{next_idx + 1}/{total_display}]\n\n"
+        f"{item['meta_line']}\n"
+        f"<blockquote expandable>{html.escape(item['caption'][:400])}</blockquote>\n\n"
+        f"📡 Source: {html.escape(item['source_label'])} • @Plendes_bot"
     )
     buttons = [
         [Button.inline("⏭️ Next", data=f"asupan_next_{owner_uid}".encode('utf-8'))]
     ]
 
-    file_payload = item.get("uploaded_handle")
-    if not file_payload:
-        if os.path.exists(item.get("file", "")):
-            file_payload = await fast_telethon.fast_upload(app, item["file"], workers=8)
-        else:
-            file_payload = item.get("file")
-
     sent_msg = await app.send_file(
         event.chat_id,
-        file=file_payload,
+        file=item["file"],
         caption=caption_text,
         parse_mode='html',
         buttons=buttons,
-        supports_streaming=True
+        supports_streaming=True,
+        force_document=False
     )
 
     try:
@@ -5613,7 +5742,6 @@ async def cb_asupan_next(event):
             pass
 
     session["last_msg_id"] = sent_msg.id
-
     try:
         if item.get("file") and os.path.exists(item["file"]):
             os.remove(item["file"])
@@ -5622,7 +5750,7 @@ async def cb_asupan_next(event):
         
 # --- [ FITUR ADMIN & INFO ] ---
 async def is_user_admin(client, chat_id, user_id):
-    if user_id == OWNER_ID:
+    if is_owner_user(user_id):
         return True
     try:
         perms = await client.get_permissions(chat_id, user_id)
@@ -5642,7 +5770,7 @@ async def is_user_admin(client, chat_id, user_id):
         pass
     return False
 
-@app.on(events.NewMessage(pattern=r"^[/!]ban"))
+@app.on(events.NewMessage(pattern=cmd_pat("ban", r"(?:\s+[\s\S]*)?")))
 async def cmd_ban(event):
     if not event.is_group: return
     if not await is_user_admin(app, event.chat_id, event.sender_id):
@@ -5663,7 +5791,7 @@ async def cmd_ban(event):
     except Exception as e:
         await event.reply(f"❌ Gagal ban member: {html.escape(str(e))}")
 
-@app.on(events.NewMessage(pattern=r"^[/!]info(?:\s+(.*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("info", r"(?:\s+([\s\S]*))?")))
 async def cmd_info(event):
     target = await event.get_sender()
     reply = await event.get_reply_message()
@@ -5697,17 +5825,27 @@ async def cmd_info(event):
     
 #--- [ PRAYTIME ] ---
 
+def _extract_aladhan_coords(meta):
+    """Ambil koordinat akurat dari response Aladhan (hindari placeholder dummy 8.8888888, 7.7777777)."""
+    try:
+        lat_f = float(meta.get("latitude", 0))
+        lon_f = float(meta.get("longitude", 0))
+        if abs(lat_f - 8.8888888) < 0.001 and abs(lon_f - 7.7777777) < 0.001:
+            loc = (meta.get("method") or {}).get("location") or {}
+            if "latitude" in loc and "longitude" in loc:
+                return f"{float(loc['latitude']):.5f}", f"{float(loc['longitude']):.5f}"
+            return None, None
+        return f"{lat_f:.5f}", f"{lon_f:.5f}"
+    except Exception:
+        return None, None
+
+
 def buat_tampilan_jadwal(city, res_data):
     timings = res_data["data"]["timings"]
     meta = res_data["data"]["meta"]
-    
-    try:
-        lat = f"{float(meta.get('latitude', 0)):.5f}"
-        lon = f"{float(meta.get('longitude', 0)):.5f}"
-    except:
-        lat = str(meta.get("latitude", "Tidak diketahui"))
-        lon = str(meta.get("longitude", "Tidak diketahui"))
-        
+
+    lat, lon = _extract_aladhan_coords(meta)
+    coord_line = f"🌐 **Kordinat:** `{lat}, {lon}`\n" if (lat and lon) else ""
     timezone = meta.get("timezone", "UTC")
     method_name = meta.get("method", {}).get("name", "Standard")
 
@@ -5715,7 +5853,7 @@ def buat_tampilan_jadwal(city, res_data):
         f"🕌 **JADWAL SHALAT & DATA GEOLOKASI** 🕌\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"📍 **Wilayah :** `{city.upper()}`\n"
-        f"🌐 **Kordinat:** `{lat}, {lon}`\n"
+        f"{coord_line}"
         f"⏳ **Timezone:** `{timezone}`\n"
         f"🧮 **Metode  :** `{method_name}`\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -5729,10 +5867,11 @@ def buat_tampilan_jadwal(city, res_data):
     )
     return text
 
-@app.on(events.NewMessage(pattern=r"^[/!]praytime"))
+@app.on(events.NewMessage(pattern=cmd_pat("praytime", r"(?:\s+([\s\S]*))?")))
 async def cmd_praytime(event):
     chat_id = event.chat_id
     user_id = event.sender_id
+    city_arg = (event.pattern_match.group(1) or "").strip()
     db = load_db(DB_PRAYER)
     
     current_data = db.get(str(chat_id), {})
@@ -5741,6 +5880,32 @@ async def cmd_praytime(event):
     
     is_group = event.is_group
     admin_status = await is_user_admin(app, chat_id, user_id) if is_group else True
+
+    # Direct city lookup when user passes `/praytime <kota>`
+    if city_arg:
+        status = await event.reply(f"⏳ `Mengecek jadwal shalat untuk {city_arg}...`", parse_mode='md')
+        url = f"https://api.aladhan.com/v1/timingsByAddress?address={urllib.parse.quote(city_arg)}"
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        res_data = await resp.json()
+                        if admin_status:
+                            db[str(chat_id)] = {
+                                "city": city_arg,
+                                "lang": current_lang,
+                                "timings": res_data["data"]["timings"],
+                                "timezone": res_data["data"]["meta"].get("timezone", "Asia/Jakarta"),
+                                "date": datetime.now().strftime("%Y-%m-%d"),
+                                "last_notified": {}
+                            }
+                            save_db(DB_PRAYER, db)
+                        text_jadwal = buat_tampilan_jadwal(city_arg, res_data)
+                        return await status.edit(text_jadwal, parse_mode='md')
+                    else:
+                        return await status.edit(f"❌ Kota `{city_arg}` tidak ditemukan di API Aladhan.", parse_mode='md')
+        except Exception as e:
+            return await status.edit(f"❌ Gagal mengambil jadwal shalat: `{str(e)[:80]}`", parse_mode='md')
     
     if not admin_status:
         if current_city == "Belum Diatur ⚠️":
@@ -6376,7 +6541,8 @@ def _clean_text(s):
 def get_deno_version():
     try:
         out = subprocess.check_output(["deno", "--version"], stderr=subprocess.DEVNULL, timeout=5).decode().splitlines()[0]
-        return _clean_text(out.replace("deno", "").strip())
+        clean = _clean_text(out.replace("deno", "").strip())
+        return clean.split()[0] if clean else "Unknown"
     except Exception:
         return "Not Installed"
 
@@ -6394,15 +6560,22 @@ def get_telethon_version():
     except Exception:
         return "Unknown"
 
+def _pct_color(pct, default_col):
+    if pct >= 85:
+        return (242, 114, 125)  # Coral red
+    if pct >= 65:
+        return (245, 194, 107)  # Amber
+    return default_col
+
 def render_dashboard(stats, net_speed, avatar_source=None):
     if not Image: return None
 
     width = 1920
-    row_h = [320, 420, 300]
-    margin, gap, title_h = 60, 36, 130
-    bg_main, card_bg = (20, 19, 23), (32, 31, 38)
-    text_title, text_body, text_muted = (230, 224, 233), (202, 196, 208), (147, 143, 153)
-    bar_bg, accent_blue, accent_green, accent_purple, accent_yellow = (54, 52, 59), (168, 199, 250), (155, 214, 124), (200, 170, 240), (240, 200, 120)
+    row_h = [310, 425, 305]
+    margin, gap, title_h = 60, 34, 130
+    bg_main, card_bg, card_border = (16, 17, 23), (26, 28, 37), (46, 50, 66)
+    text_title, text_body, text_muted = (240, 243, 250), (210, 215, 228), (138, 146, 166)
+    bar_bg, accent_blue, accent_green, accent_purple, accent_yellow = (45, 49, 64), (110, 178, 255), (118, 222, 148), (192, 156, 255), (248, 200, 108)
 
     height = margin + title_h + sum(row_h) + gap * 2 + margin
     img = Image.new("RGB", (width, height), bg_main)
@@ -6410,15 +6583,25 @@ def render_dashboard(stats, net_speed, avatar_source=None):
 
     try:
         f_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 54)
-        f_sub = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 26)
-        f_head = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 34)
-        f_body = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 26)
-        f_body_b = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 26)
+        f_sub = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 24)
+        f_head = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 33)
+        f_body = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 25)
+        f_body_b = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 25)
     except:
         f_title = f_sub = f_head = f_body = f_body_b = ImageFont.load_default()
 
+    # Header + Live Badge
     draw.text((margin, margin), "System Stats", font=f_title, fill=text_title)
-    draw.text((margin + 3, margin + 68), "Bot Dashboard", font=f_sub, fill=text_muted)
+    draw.text((margin + 3, margin + 68), "Real-Time Bot & Server Telemetry", font=f_sub, fill=text_muted)
+
+    badge_txt = f"ONLINE  •  {stats['sys']['hostname']}"
+    bw = int(draw.textlength(badge_txt, font=f_body_b))
+    bx2 = width - margin
+    bx1 = bx2 - bw - 56
+    by1, by2 = margin + 16, margin + 70
+    draw_rounded_rect(draw, (bx1, by1, bx2, by2), 27, fill=card_bg, outline=card_border, width=2)
+    draw.ellipse([bx1 + 20, by1 + 20, bx1 + 34, by1 + 34], fill=accent_green)
+    draw.text((bx1 + 44, by1 + 12), badge_txt, font=f_body_b, fill=text_body)
 
     col_w = (width - margin * 2 - gap) // 2
     l_x, r_x = margin, margin + col_w + gap
@@ -6432,27 +6615,37 @@ def render_dashboard(stats, net_speed, avatar_source=None):
         cards[(ri, 0)] = (l_x, ry, l_x + col_w, ry + row_h[ri])
         cards[(ri, 1)] = (r_x, ry, r_x + col_w, ry + row_h[ri])
     for rect in cards.values():
-        draw_rounded_rect(draw, rect, 28, fill=card_bg)
+        draw_rounded_rect(draw, rect, 26, fill=card_bg, outline=card_border, width=2)
 
     PAD = 36
 
     # ---- CPU ----
     x0, y0c, x1, y1c = cards[(0, 0)]
-    draw_card_header(draw, x0 + PAD, y0c + PAD, "CPU", f_head, text_title, accent_green)
-    draw.text((x0 + PAD, y0c + PAD + 66), f"Cores : {stats['cpu']['cores']}", font=f_body, fill=text_muted)
-    draw.text((x0 + PAD, y0c + PAD + 106), f"Freq  : {stats['cpu']['freq']}", font=f_body, fill=text_muted)
-    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 180, col_w - PAD * 2, 24, stats['cpu']['load'], bar_bg, accent_green)
-    draw.text((x0 + PAD, y0c + PAD + 216), f"Load: {stats['cpu']['load']:.1f}%", font=f_body, fill=text_body)
+    cpu_pct = stats['cpu']['load']
+    cpu_col = _pct_color(cpu_pct, accent_green)
+    draw_card_header(draw, x0 + PAD, y0c + PAD, "CPU", f_head, text_title, cpu_col)
+    pct_str = f"{cpu_pct:.1f}%"
+    draw.text((x1 - PAD - draw.textlength(pct_str, font=f_head), y0c + PAD), pct_str, font=f_head, fill=cpu_col)
+    draw.text((x0 + PAD, y0c + PAD + 70), f"Cores : {stats['cpu']['cores']}", font=f_body, fill=text_muted)
+    draw.text((x0 + PAD, y0c + PAD + 110), f"Freq  : {stats['cpu']['freq']}", font=f_body, fill=text_muted)
+    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 178, col_w - PAD * 2, 22, cpu_pct, bar_bg, cpu_col)
+    draw.text((x0 + PAD, y0c + PAD + 212), f"Current Load: {cpu_pct:.1f}%", font=f_body, fill=text_body)
 
     # ---- MEMORY ----
     x0, y0c, x1, y1c = cards[(0, 1)]
-    draw_card_header(draw, x0 + PAD, y0c + PAD, "MEMORY", f_head, text_title, accent_green)
     ram = stats["ram"]
-    draw.text((x0 + PAD, y0c + PAD + 66), f"RAM : {humanize_bytes(ram['used'])} / {humanize_bytes(ram['total'])}", font=f_body, fill=text_body)
-    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 110, col_w - PAD * 2, 20, ram['pct'], bar_bg, accent_green)
     swap = stats["swap"]
-    draw.text((x0 + PAD, y0c + PAD + 172), f"SWAP: {humanize_bytes(swap['used'])} / {humanize_bytes(swap['total'])}", font=f_body, fill=text_body)
-    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 216, col_w - PAD * 2, 20, swap['pct'], bar_bg, accent_green)
+    ram_col = _pct_color(ram['pct'], accent_green)
+    swap_col = _pct_color(swap['pct'], accent_blue)
+    draw_card_header(draw, x0 + PAD, y0c + PAD, "MEMORY", f_head, text_title, ram_col)
+    draw.text((x0 + PAD, y0c + PAD + 68), f"RAM  : {humanize_bytes(ram['used'])} / {humanize_bytes(ram['total'])}", font=f_body, fill=text_body)
+    rp_s = f"{ram['pct']:.1f}%"
+    draw.text((x1 - PAD - draw.textlength(rp_s, font=f_body_b), y0c + PAD + 68), rp_s, font=f_body_b, fill=ram_col)
+    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 108, col_w - PAD * 2, 20, ram['pct'], bar_bg, ram_col)
+    draw.text((x0 + PAD, y0c + PAD + 166), f"SWAP : {humanize_bytes(swap['used'])} / {humanize_bytes(swap['total'])}", font=f_body, fill=text_body)
+    sp_s = f"{swap['pct']:.1f}%"
+    draw.text((x1 - PAD - draw.textlength(sp_s, font=f_body_b), y0c + PAD + 166), sp_s, font=f_body_b, fill=swap_col)
+    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 206, col_w - PAD * 2, 20, swap['pct'], bar_bg, swap_col)
 
     # ---- SYSTEM INFO ----
     x0, y0c, x1, y1c = cards[(1, 0)]
@@ -6465,41 +6658,48 @@ def render_dashboard(stats, net_speed, avatar_source=None):
     ]
     fy = y0c + PAD + 64
     for label, val in fields:
-        draw.text((x0 + PAD, fy), f"{label} :", font=f_body_b, fill=text_muted)
-        draw.text((x0 + PAD + 190, fy), str(val)[:40], font=f_body, fill=text_body)
+        draw.text((x0 + PAD, fy), f"{label}", font=f_body_b, fill=text_muted)
+        draw.text((x0 + PAD + 165, fy), f":  {str(val)[:36]}", font=f_body, fill=text_body)
         fy += 46
 
     # ---- BOT INFO ----
     x0, y0c, x1, y1c = cards[(1, 1)]
     draw_card_header(draw, x0 + PAD, y0c + PAD, "Bot Info", f_head, text_title, accent_purple)
     bot = stats["bot"]
-    bot_fields = [("Username", bot['username']), ("Bot ID", str(bot['id'])), ("Owner", bot['owner'])]
-    fy = y0c + PAD + 64
+    bot_fields = [("Username", bot['username']), ("Bot ID", str(bot['id'])), ("Owner", bot['owner']), ("Status", "Active")]
+    fy = y0c + PAD + 68
     for label, val in bot_fields:
-        draw.text((x0 + PAD, fy), f"{label} :", font=f_body_b, fill=text_muted)
-        draw.text((x0 + PAD + 210, fy), str(val)[:28], font=f_body, fill=text_body)
-        fy += 46
+        draw.text((x0 + PAD, fy), f"{label}", font=f_body_b, fill=text_muted)
+        val_col = accent_green if label == "Status" else text_body
+        draw.text((x0 + PAD + 175, fy), f":  {str(val)[:24]}", font=f_body, fill=val_col)
+        fy += 52
 
-    avatar_size = 240
-    paste_avatar_or_placeholder(img, avatar_source, x1 - PAD - avatar_size, y0c + (row_h[1] - avatar_size) // 2, avatar_size, avatar_size, radius=20)
+    avatar_size = 248
+    av_x = x1 - PAD - avatar_size
+    av_y = y0c + (row_h[1] - avatar_size) // 2 + 8
+    draw_rounded_rect(draw, (av_x - 4, av_y - 4, av_x + avatar_size + 4, av_y + avatar_size + 4), 24, fill=card_border, outline=accent_purple, width=2)
+    paste_avatar_or_placeholder(img, avatar_source, av_x, av_y, avatar_size, avatar_size, radius=20)
 
     # ---- DISK INFO ----
     x0, y0c, x1, y1c = cards[(2, 0)]
-    draw_card_header(draw, x0 + PAD, y0c + PAD, "Disk Info", f_head, text_title, accent_blue)
     disk = stats["disk"]
-    draw.text((x0 + PAD, y0c + PAD + 66), f"Total : {disk['total']:.1f} GB", font=f_body, fill=text_muted)
+    disk_col = _pct_color(disk['pct'], accent_blue)
+    draw_card_header(draw, x0 + PAD, y0c + PAD, "Disk Info", f_head, text_title, disk_col)
+    dp_s = f"{disk['pct']:.1f}%"
+    draw.text((x1 - PAD - draw.textlength(dp_s, font=f_head), y0c + PAD), dp_s, font=f_head, fill=disk_col)
+    draw.text((x0 + PAD, y0c + PAD + 68), f"Total : {disk['total']:.1f} GB", font=f_body, fill=text_muted)
     draw.text((x0 + PAD, y0c + PAD + 106), f"Used  : {disk['used']:.1f} GB", font=f_body, fill=text_muted)
-    draw.text((x0 + PAD, y0c + PAD + 146), f"Free  : {disk['free']:.1f} GB", font=f_body, fill=text_muted)
-    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 206, col_w - PAD * 2, 24, disk['pct'], bar_bg, accent_blue)
-    draw.text((x0 + PAD, y0c + PAD + 242), f"Usage: {disk['pct']:.1f}%", font=f_body, fill=text_body)
+    draw.text((x0 + PAD, y0c + PAD + 144), f"Free  : {disk['free']:.1f} GB", font=f_body, fill=text_muted)
+    draw_progress_bar(draw, x0 + PAD, y0c + PAD + 202, col_w - PAD * 2, 22, disk['pct'], bar_bg, disk_col)
+    draw.text((x0 + PAD, y0c + PAD + 236), f"Usage: {disk['pct']:.1f}%", font=f_body, fill=text_body)
 
     # ---- NETWORK TRAFFIC ----
     x0, y0c, x1, y1c = cards[(2, 1)]
     draw_card_header(draw, x0 + PAD, y0c + PAD, "Network Traffic", f_head, text_title, accent_yellow)
-    draw.text((x0 + PAD, y0c + PAD + 70), f"↓ Download : {humanize_bytes(net_speed['rxps'])}/s", font=f_body, fill=text_body)
-    draw.text((x0 + PAD, y0c + PAD + 118), f"↑ Upload   : {humanize_bytes(net_speed['txps'])}/s", font=f_body, fill=text_body)
-    draw.text((x0 + PAD, y0c + PAD + 182), f"Total RX : {humanize_bytes(net_speed['total_rx'])}", font=f_body, fill=text_muted)
-    draw.text((x0 + PAD, y0c + PAD + 222), f"Total TX : {humanize_bytes(net_speed['total_tx'])}", font=f_body, fill=text_muted)
+    draw.text((x0 + PAD, y0c + PAD + 70), f"↓ Download : {humanize_bytes(net_speed['rxps'])}/s", font=f_body_b, fill=accent_green)
+    draw.text((x0 + PAD, y0c + PAD + 118), f"↑ Upload   : {humanize_bytes(net_speed['txps'])}/s", font=f_body_b, fill=accent_blue)
+    draw.text((x0 + PAD, y0c + PAD + 184), f"Total RX   : {humanize_bytes(net_speed['total_rx'])}", font=f_body, fill=text_muted)
+    draw.text((x0 + PAD, y0c + PAD + 224), f"Total TX   : {humanize_bytes(net_speed['total_tx'])}", font=f_body, fill=text_muted)
 
     bio = io.BytesIO()
     bio.name = "dashboard.png"
@@ -6508,7 +6708,7 @@ def render_dashboard(stats, net_speed, avatar_source=None):
     return bio
 
 # --- [ HANDLER COMMAND /STATS ATAU /INFO ] ---
-@app.on(events.NewMessage(pattern=r"^[/!]stats(?:@Plendes_bot)?$"))
+@app.on(events.NewMessage(pattern=cmd_pat("stats")))
 async def stats_cmd_handler(event):
     if not psutil or not Image:
         return await event.reply("❌ **Library Kurang!**\nJalanin: `pip install Pillow psutil`\n`sudo apt install fonts-dejavu`")
@@ -7342,9 +7542,9 @@ async def terminal_loop():
 
 
 # --- [ MIRROR: /mirror <link>  ATAU  /mirror (reply ke file) -> gofile ] ---
-@app.on(events.NewMessage(pattern="/mirror"))
+@app.on(events.NewMessage(pattern=cmd_pat("mirror", r"(?:\s+([\s\S]*))?")))
 async def cmd_mirror(event):
-    arg = event.text.split(" ", 1)[1].strip() if " " in event.text else ""
+    arg = (event.pattern_match.group(1) or "").strip()
     reply = await event.get_reply_message()
 
     if not arg and not (reply and reply.media):
@@ -7610,7 +7810,7 @@ async def download_social_media_for_snatch(url: str, download_folder: str) -> Li
     return valid_files
 
 
-@app.on(events.NewMessage(pattern=r"^[/!](?:snatch)(?:@Plendes_bot)?(?:\s+(.*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("snatch", r"(?:\s+([\s\S]*))?")))
 async def cmd_snatch(event):
     """
     Perintah /snatch untuk menambahkan foto/video/GIF/stiker ke sticker pack Telegram,
@@ -7779,7 +7979,7 @@ async def cmd_snatch(event):
         "• Mendukung foto, video, animasi GIF, stiker WebP animasi, dan album multimedia.\n\n"
         "<b>📌 Cara Penggunaan:</b>\n"
         "1. <b>Reply Media Telegram:</b>\n"
-        "   Balas foto, video, GIF, atau stiker dengan <code>/snatch</code>[emoji]</code>\n"
+        "   Balas foto, video, GIF, atau stiker dengan <code>/snatch [emoji]</code>\n"
         "   Contoh: <code>/snatch 🔥</code>\n\n"
         "2. <b>Pilih Detik Mulai (Video):</b>\n"
         "   Kamu bisa menentukan awal klip stiker (maks 3 detik):\n"
@@ -7912,7 +8112,7 @@ async def cb_snatch_cancel(event):
 # --- [ FITUR QUOTATION CHAT TO STICKER (/qu) ] ---
 # =====================================================================
 
-@app.on(events.NewMessage(pattern=r"^[/!.]qu(?:@\w+)?(?:\s+([\s\S]*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("qu", r"(?:\s+([\s\S]*))?", prefixes="/!.")))
 async def cmd_qu(event):
     """
     Perintah /qu untuk mengubah pesan obrolan (teks, stiker, balasan quote, avatar pengirim)
@@ -7978,6 +8178,35 @@ async def cmd_qu(event):
 
         quote_msgs = []
         avatar_cache = {}
+        role_title_cache = {}
+
+        async def _get_sender_role_title(chat_id, uid):
+            if not uid or not (event.is_group or event.is_channel):
+                return None, None
+            if uid in role_title_cache:
+                return role_title_cache[uid]
+            role, title = None, None
+            try:
+                from telethon.tl.types import (
+                    ChannelParticipantCreator, ChannelParticipantAdmin,
+                    ChatParticipantCreator, ChatParticipantAdmin,
+                )
+                part_res = await app(GetParticipantRequest(chat_id, uid))
+                p = getattr(part_res, "participant", part_res)
+                rank = (getattr(p, "rank", None) or "").strip()
+                if isinstance(p, (ChannelParticipantCreator, ChatParticipantCreator)):
+                    role = "owner"
+                    title = rank or "owner"
+                elif isinstance(p, (ChannelParticipantAdmin, ChatParticipantAdmin)):
+                    role = "admin"
+                    title = rank or "admin"
+                elif rank:
+                    role = "member"
+                    title = rank
+            except Exception:
+                pass
+            role_title_cache[uid] = (role, title)
+            return role, title
 
         for idx, m in enumerate(raw_msgs):
             sender = await m.get_sender()
@@ -8022,11 +8251,13 @@ async def cmd_qu(event):
             # Balasan pesan (reply quote preview)
             reply_sender_name = None
             reply_snippet = None
+            reply_user_id = None
             if m.is_reply:
                 try:
                     inner_reply = await m.get_reply_message()
                     if inner_reply:
                         inner_sender = await inner_reply.get_sender()
+                        reply_user_id = getattr(inner_reply, 'sender_id', None)
                         if inner_sender:
                             i_first = getattr(inner_sender, 'first_name', '') or ''
                             i_last = getattr(inner_sender, 'last_name', '') or ''
@@ -8035,14 +8266,29 @@ async def cmd_qu(event):
                 except Exception:
                     pass
 
+            # Format waktu lokal (WIB / UTC+7) untuk timestamp authentic di sudut kanan bawah bubble
+            time_str = ""
+            try:
+                if getattr(m, "date", None):
+                    local_dt = m.date.astimezone(timezone(timedelta(hours=7)))
+                    time_str = local_dt.strftime("%H:%M")
+            except Exception:
+                pass
+
+            sender_role, sender_title = await _get_sender_role_title(event.chat_id, user_id)
+
             quote_msgs.append({
                 "sender_name": sender_name,
                 "user_id": user_id,
+                "sender_role": sender_role,
+                "sender_title": sender_title,
                 "text": text,
                 "avatar_bytes": avatar_bytes,
                 "media_bytes": media_bytes,
                 "reply_sender": reply_sender_name,
-                "reply_text": reply_snippet
+                "reply_text": reply_snippet,
+                "reply_user_id": reply_user_id,
+                "time_str": time_str,
             })
 
         # Render stiker quotation HD dengan supersampling 2x
@@ -8154,7 +8400,7 @@ async def fetch_and_render_racing(source_key: str) -> Tuple[Optional[str], Optio
     return img_path, data
 
 
-@app.on(events.NewMessage(pattern=r"^[/!]racing(?:@Plendes_bot)?(?:\s+(.*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("racing", r"(?:\s+([\s\S]*))?")))
 async def cmd_racing(event):
     """
     Perintah utama /racing untuk menampilkan klasemen dan hasil sesi balapan
@@ -8194,10 +8440,10 @@ async def cmd_racing(event):
         return
 
     caption = (
-        f"🏎️ **{data.get('title')}**\n"
-        f"📊 **{data.get('subtitle')}**\n\n"
-        f"_Gunakan tombol di bawah untuk mengganti sesi balapan atau seri secara instan._\n"
-        f"🏁 _Powered by TeleBot Racing Hub • @Plendes_bot_"
+        f"🏎️ <b>{html.escape(str(data.get('title') or ''))}</b>\n"
+        f"📊 <b>{html.escape(str(data.get('subtitle') or ''))}</b>\n\n"
+        f"<i>Gunakan tombol di bawah untuk mengganti sesi balapan atau seri secara instan.</i>\n"
+        f"🏁 <i>Powered by TeleBot Racing Hub • @{BOT_USERNAME}</i>"
     )
     buttons = get_racing_buttons(source_key)
 
@@ -8207,7 +8453,7 @@ async def cmd_racing(event):
             file=img_path,
             caption=caption,
             buttons=buttons,
-            parse_mode='md'
+            parse_mode='html'
         )
         await status_msg.delete()
     except Exception as e:
@@ -8220,7 +8466,7 @@ async def cmd_racing(event):
                 pass
 
 
-@app.on(events.NewMessage(pattern=r"^[/!]f1(?:@Plendes_bot)?(?:\s+(.*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("f1", r"(?:\s+([\s\S]*))?")))
 async def cmd_f1(event):
     """Shortcut /f1 untuk langsung membuka Formula 1."""
     arg = (event.pattern_match.group(1) or "").strip().lower()
@@ -8245,9 +8491,9 @@ async def cmd_f1(event):
         return
 
     caption = (
-        f"🏎️ **{data.get('title')}**\n"
-        f"📊 **{data.get('subtitle')}**\n\n"
-        f"🏁 _Powered by TeleBot Racing Hub • @Plendes_bot_"
+        f"🏎️ <b>{html.escape(str(data.get('title') or ''))}</b>\n"
+        f"📊 <b>{html.escape(str(data.get('subtitle') or ''))}</b>\n\n"
+        f"🏁 <i>Powered by TeleBot Racing Hub • @{BOT_USERNAME}</i>"
     )
     buttons = get_racing_buttons(source_key)
 
@@ -8257,7 +8503,7 @@ async def cmd_f1(event):
             file=img_path,
             caption=caption,
             buttons=buttons,
-            parse_mode='md'
+            parse_mode='html'
         )
         await status_msg.delete()
     except Exception as e:
@@ -8270,7 +8516,7 @@ async def cmd_f1(event):
                 pass
 
 
-@app.on(events.NewMessage(pattern=r"^[/!]motogp(?:@Plendes_bot)?(?:\s+(.*))?"))
+@app.on(events.NewMessage(pattern=cmd_pat("motogp", r"(?:\s+([\s\S]*))?")))
 async def cmd_motogp(event):
     """Shortcut /motogp untuk langsung membuka MotoGP."""
     arg = (event.pattern_match.group(1) or "").strip().lower()
@@ -8293,9 +8539,9 @@ async def cmd_motogp(event):
         return
 
     caption = (
-        f"🏍️ **{data.get('title')}**\n"
-        f"📊 **{data.get('subtitle')}**\n\n"
-        f"🏁 _Powered by TeleBot Racing Hub • @Plendes_bot_"
+        f"🏍️ <b>{html.escape(str(data.get('title') or ''))}</b>\n"
+        f"📊 <b>{html.escape(str(data.get('subtitle') or ''))}</b>\n\n"
+        f"🏁 <i>Powered by TeleBot Racing Hub • @{BOT_USERNAME}</i>"
     )
     buttons = get_racing_buttons(source_key)
 
@@ -8305,7 +8551,7 @@ async def cmd_motogp(event):
             file=img_path,
             caption=caption,
             buttons=buttons,
-            parse_mode='md'
+            parse_mode='html'
         )
         await status_msg.delete()
     except Exception as e:
@@ -8330,10 +8576,10 @@ async def cb_racing_switch(event):
         return
 
     caption = (
-        f"🏎️ **{data.get('title')}**\n"
-        f"📊 **{data.get('subtitle')}**\n\n"
-        f"_Gunakan tombol di bawah untuk mengganti sesi balapan atau seri secara instan._\n"
-        f"🏁 _Powered by TeleBot Racing Hub • @Plendes_bot_"
+        f"🏎️ <b>{html.escape(str(data.get('title') or ''))}</b>\n"
+        f"📊 <b>{html.escape(str(data.get('subtitle') or ''))}</b>\n\n"
+        f"<i>Gunakan tombol di bawah untuk mengganti sesi balapan atau seri secara instan.</i>\n"
+        f"🏁 <i>Powered by TeleBot Racing Hub • @{BOT_USERNAME}</i>"
     )
     buttons = get_racing_buttons(source_key)
 
@@ -8344,7 +8590,7 @@ async def cb_racing_switch(event):
             file=img_path,
             caption=caption,
             buttons=buttons,
-            parse_mode='md'
+            parse_mode='html'
         )
         await event.delete()
     except Exception as e:
@@ -8488,11 +8734,11 @@ async def check_restart_notification():
 
 
 # --- [ REGISTER MODERATION & VERIFY MODULES ] ---
-register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
-                    DB_FILTERS, DB_NOTES, DB_WELCOME)
-register_verify(app, load_db, save_db, is_user_admin, OWNER_ID,
+register_moderation(app, load_db, save_db, is_user_admin, OWNER_IDS,
+                    DB_FILTERS, DB_NOTES, DB_WELCOME, bot_username=BOT_USERNAME)
+register_verify(app, load_db, save_db, is_user_admin, OWNER_IDS,
                 GEMINI_KEYS, MODEL_NAME,
-                DB_VERIFY_SETTINGS, DB_VERIFY_PENDING, DB_WELCOME)
+                DB_VERIFY_SETTINGS, DB_VERIFY_PENDING, DB_WELCOME, bot_username=BOT_USERNAME)
 
 
 # --- [ INITIALIZATION LOOP ] ---

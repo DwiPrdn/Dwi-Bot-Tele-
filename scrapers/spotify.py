@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import aiohttp
 from bs4 import BeautifulSoup
 from .aria2_dl import aria2_download
+from .youtube import _find_js_runtime, prepare_audio_cover, _probe_audio_duration, YouTubeScraper
 
 logging.basicConfig(
     level=logging.INFO,
@@ -214,153 +215,265 @@ class SpotifyScraper:
             cover_url=cover_url
         )
 
-    async def _download_audio_stream(
-        self,
-        query: str,
-        dest_path: str,
-        cover_path: Optional[str] = None,
-        title: str = "",
-        artist: str = ""
-    ) -> bool:
-        """
-        Mencari dan mengunduh audio:
-        1. Coba pencarian YouTube via yt-dlp dengan cookies/ejs.
-        2. Fallback ke SoundCloud search (cookieless).
-        Lalu encode ke MP3 192k dengan menyematkan ID3 metadata dan album art.
-        """
-        temp_audio = f"{dest_path}.raw.webm"
-        if os.path.exists(temp_audio):
-            try: os.remove(temp_audio)
-            except: pass
-
-        download_success = False
-
-        # --- Tier 1: YouTube Search via yt-dlp ---
-        yt_args = [
+    async def _resolve_audio_stream_via_ytdlp(self, search_spec: str, use_cookies: bool = False) -> Optional[Dict[str, Any]]:
+        """Resolve direct non-HLS audio stream URL & headers using single-shot yt-dlp -J."""
+        cmd = [
             "yt-dlp",
-            f"ytsearch1:{query}",
+            search_spec,
             "--no-playlist",
-            "-f", "bestaudio[ext=m4a]/bestaudio/best",
-            "-o", temp_audio,
+            "--no-warnings",
+            "--skip-download",
+            "-J",
             "--remote-components", "ejs:github",
-            "--no-warnings"
         ]
-        if self.cookie_file and os.path.exists(self.cookie_file):
-            yt_args.extend(["--cookies", self.cookie_file])
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *yt_args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            await proc.communicate()
-            if proc.returncode == 0 and os.path.exists(temp_audio) and os.path.getsize(temp_audio) > 10000:
-                download_success = True
-        except Exception as e:
-            logger.warning(f"Spotify YouTube search download failed: {e}")
-
-        # --- Tier 2: Fallback SoundCloud Search via yt-dlp ---
-        if not download_success:
-            logger.info(f"[Spotify] Falling back to SoundCloud search for: {query}")
-            sc_args = [
-                "yt-dlp",
-                f"scsearch1:{query}",
-                "--no-playlist",
-                "-f", "bestaudio[format_id!*=preview]/bestaudio/best",
-                "-o", temp_audio,
-                "--no-warnings"
-            ]
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *sc_args,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                await proc.communicate()
-                if proc.returncode == 0 and os.path.exists(temp_audio) and os.path.getsize(temp_audio) > 10000:
-                    download_success = True
-            except Exception as e:
-                logger.warning(f"Spotify SoundCloud search download failed: {e}")
-
-        if not download_success or not os.path.exists(temp_audio):
-            return False
-
-        # --- Tier 3: Encode to MP3 with Metadata and Cover Art ---
-        cmd = ["ffmpeg", "-y", "-i", temp_audio]
-        if cover_path and os.path.exists(cover_path) and os.path.getsize(cover_path) > 0:
-            cmd.extend(["-i", cover_path, "-map", "0:a", "-map", "1:0", "-c:v", "mjpeg"])
-            cmd.extend(["-id3v2_version", "3", "-metadata:s:v", 'title="Album cover"', "-metadata:s:v", 'comment="Cover (front)"'])
-        else:
-            cmd.extend(["-map", "0:a"])
-
-        cmd.extend([
-            "-c:a", "libmp3lame",
-            "-b:a", "192k",
-            "-metadata", f"title={title}",
-            "-metadata", f"artist={artist}",
-            dest_path
-        ])
+        js_rt = _find_js_runtime()
+        if js_rt:
+            cmd.extend(["--js-runtimes", js_rt])
+        if use_cookies and self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0:
+            cmd.extend(["--cookies", self.cookie_file])
 
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=35)
+            if proc.returncode != 0 or not stdout:
+                return None
+            parsed = json.loads(stdout.decode("utf-8", errors="ignore"))
+            if isinstance(parsed, dict) and parsed.get("entries"):
+                entries = [e for e in parsed["entries"] if isinstance(e, dict)]
+                meta = entries[0] if entries else None
+            elif isinstance(parsed, dict):
+                meta = parsed
+            else:
+                meta = None
+            if not meta:
+                return None
+            fmt = YouTubeScraper._select_best_audio_stream(meta.get("formats") or [])
+            if fmt and fmt.get("url"):
+                return {
+                    "url": fmt["url"],
+                    "ext": (fmt.get("ext") or "webm").lower(),
+                    "headers": dict(fmt.get("http_headers") or {}),
+                    "duration": float(meta.get("duration") or 0),
+                    "thumbnail": YouTubeScraper._pick_best_thumbnail_url(meta),
+                }
+        except Exception as e:
+            logger.warning(f"[Spotify] Resolve stream ({search_spec[:24]}) failed: {e}")
+        return None
+
+    async def _download_audio_stream(
+        self,
+        query: str,
+        dest_path: str,
+        cover_url: Optional[str] = None,
+        title: str = "",
+        artist: str = "",
+    ) -> Dict[str, Any]:
+        """
+        Ultra-fast Spotify track downloader:
+        1. Resolve direct audio URL (Tier 1: YouTube, Tier 2: SoundCloud) via yt-dlp -J.
+        2. Download audio stream + HD cover art IN PARALLEL via persistent 16-connection aria2c!
+        3. Normalize cover via Pillow (embedded full cover + guaranteed <=320x320 Telegram thumb).
+        4. Encode to MP3 192k with ID3v2.3 metadata & album art via FFmpeg.
+        Returns {"ok": bool, "thumb": Optional[str], "duration": int}.
+        """
+        raw_cover = f"{dest_path}.raw_cover.img"
+        temp_audio = None
+        download_success = False
+        resolved_dur = 0
+
+        # Kick off cover download immediately in parallel with stream URL resolution!
+        cover_task = None
+        if cover_url:
+            cover_task = asyncio.create_task(
+                aria2_download(cover_url, raw_cover, headers={"User-Agent": USER_AGENTS[0]}, connections=4, timeout=20)
+            )
+
+        # --- Tier 1: Resolve YouTube direct audio URL & download via 16-conn aria2c ---
+        stream_info = await self._resolve_audio_stream_via_ytdlp(f"ytsearch1:{query}", use_cookies=True)
+        if not stream_info:
+            # --- Tier 2: Fallback SoundCloud direct audio URL ---
+            logger.info(f"[Spotify] Falling back to SoundCloud search for: {query}")
+            stream_info = await self._resolve_audio_stream_via_ytdlp(f"scsearch1:{query}", use_cookies=False)
+
+        if stream_info and stream_info.get("url"):
+            resolved_dur = int(stream_info.get("duration") or 0)
+            # If Spotify/Deezer didn't provide a cover URL, grab thumbnail from resolved track
+            if not cover_task and stream_info.get("thumbnail"):
+                cover_task = asyncio.create_task(
+                    aria2_download(stream_info["thumbnail"], raw_cover, headers={"User-Agent": USER_AGENTS[0]}, connections=4, timeout=20)
+                )
+            temp_audio = f"{dest_path}.raw.{stream_info.get('ext') or 'webm'}"
+            if os.path.exists(temp_audio):
+                try:
+                    os.remove(temp_audio)
+                except OSError:
+                    pass
+            ok_aria = await aria2_download(
+                stream_info["url"],
+                temp_audio,
+                headers=stream_info.get("headers"),
+                connections=16,
+                timeout=120,
+            )
+            if ok_aria and os.path.exists(temp_audio) and os.path.getsize(temp_audio) > 10000:
+                download_success = True
+
+        # --- Safety fallback: direct yt-dlp download if stream was HLS-only or aria2 failed ---
+        if not download_success:
+            temp_audio = f"{dest_path}.raw.webm"
+            if os.path.exists(temp_audio):
+                try:
+                    os.remove(temp_audio)
+                except OSError:
+                    pass
+            js_rt = _find_js_runtime()
+            for search_spec, use_ck in ((f"ytsearch1:{query}", True), (f"scsearch1:{query}", False)):
+                dl_args = [
+                    "yt-dlp",
+                    search_spec,
+                    "--no-playlist",
+                    "-f", "bestaudio[format_id!*=preview]/bestaudio/best",
+                    "-o", temp_audio,
+                    "--remote-components", "ejs:github",
+                    "--no-warnings",
+                ]
+                if js_rt:
+                    dl_args.extend(["--js-runtimes", js_rt])
+                if use_ck and self.cookie_file and os.path.exists(self.cookie_file):
+                    dl_args.extend(["--cookies", self.cookie_file])
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *dl_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                    )
+                    await asyncio.wait_for(proc.communicate(), timeout=60)
+                    if proc.returncode == 0 and os.path.exists(temp_audio) and os.path.getsize(temp_audio) > 10000:
+                        download_success = True
+                        break
+                except Exception as e:
+                    logger.warning(f"[Spotify] Fallback yt-dlp ({search_spec[:20]}) failed: {e}")
+
+        # Collect cover download & normalize into crisp embedded cover + <=320x320 Telegram thumb
+        full_cover, tg_thumb = None, None
+        if cover_task:
+            try:
+                cov_ok = await cover_task
+                if cov_ok and os.path.exists(raw_cover):
+                    prefix = os.path.splitext(os.path.basename(dest_path))[0]
+                    full_cover, tg_thumb = await asyncio.to_thread(
+                        prepare_audio_cover, raw_cover, self.download_dir, prefix
+                    )
+            except Exception as e:
+                logger.warning(f"[Spotify] Cover prep error: {e}")
+            finally:
+                if os.path.exists(raw_cover):
+                    try:
+                        os.remove(raw_cover)
+                    except OSError:
+                        pass
+
+        if not download_success or not temp_audio or not os.path.exists(temp_audio):
+            if full_cover and os.path.exists(full_cover):
+                try: os.remove(full_cover)
+                except OSError: pass
+            if tg_thumb and os.path.exists(tg_thumb):
+                try: os.remove(tg_thumb)
+                except OSError: pass
+            return {"ok": False, "thumb": None, "duration": 0}
+
+        # --- Encode to MP3 with ID3v2.3 Metadata and Embedded Cover Art ---
+        def _build_cmd(with_cover: bool) -> List[str]:
+            c = ["ffmpeg", "-y", "-i", temp_audio]
+            if with_cover and full_cover and os.path.exists(full_cover):
+                c.extend([
+                    "-i", full_cover,
+                    "-map", "0:a", "-map", "1:0",
+                    "-c:v", "mjpeg",
+                    "-id3v2_version", "3",
+                    "-metadata:s:v", "title=Album cover",
+                    "-metadata:s:v", "comment=Cover (front)",
+                ])
+            else:
+                c.extend(["-map", "0:a", "-id3v2_version", "3"])
+            c.extend([
+                "-c:a", "libmp3lame",
+                "-b:a", "192k",
+                "-metadata", f"title={title}",
+                "-metadata", f"artist={artist}",
+                dest_path,
+            ])
+            return c
+
+        ok_enc = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *_build_cmd(with_cover=bool(full_cover)),
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL
+                stderr=asyncio.subprocess.DEVNULL,
             )
             await proc.communicate()
-            if os.path.exists(temp_audio):
-                try: os.remove(temp_audio)
-                except: pass
-            return proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000
+            ok_enc = (proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000)
+            if not ok_enc and full_cover:
+                proc2 = await asyncio.create_subprocess_exec(
+                    *_build_cmd(with_cover=False),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc2.communicate()
+                ok_enc = (proc2.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000)
         except Exception as e:
             logger.error(f"[Spotify] FFmpeg error: {e}")
-            if os.path.exists(temp_audio):
-                try: os.remove(temp_audio)
-                except: pass
-            return False
+        finally:
+            for tmp_f in (temp_audio, full_cover):
+                if tmp_f and os.path.exists(tmp_f):
+                    try:
+                        os.remove(tmp_f)
+                    except OSError:
+                        pass
+
+        if not ok_enc:
+            if tg_thumb and os.path.exists(tg_thumb):
+                try: os.remove(tg_thumb)
+                except OSError: pass
+            return {"ok": False, "thumb": None, "duration": 0}
+
+        if not resolved_dur:
+            resolved_dur = await asyncio.to_thread(_probe_audio_duration, dest_path)
+
+        return {"ok": True, "thumb": tg_thumb, "duration": resolved_dur}
 
     async def download_post(self, url: str) -> Dict[str, Any]:
         """
-        Download lagu dari Spotify dan simpan sebagai MP3 berkualitas tinggi.
+        Download lagu dari Spotify dan simpan sebagai MP3 berkualitas tinggi (aria2c + embedded cover).
         """
         try:
             post_data = await self.get_post_info(url)
             filename = f"spotify_{post_data.shortcode}.mp3"
             full_path = os.path.join(self.download_dir, filename)
 
-            cover_path = None
-            if post_data.cover_url:
-                cover_path = os.path.join(self.download_dir, f"spotify_{post_data.shortcode}_cover.jpg")
-                try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(post_data.cover_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                            if resp.status == 200:
-                                content = await resp.read()
-                                with open(cover_path, "wb") as f:
-                                    f.write(content)
-                except Exception as e:
-                    logger.warning(f"Gagal download cover Spotify: {e}")
-                    cover_path = None
-
             search_query = f"{post_data.artist} - {post_data.title}"
-            success = await self._download_audio_stream(
+            dl_info = await self._download_audio_stream(
                 query=search_query,
                 dest_path=full_path,
-                cover_path=cover_path,
+                cover_url=post_data.cover_url or None,
                 title=post_data.title,
-                artist=post_data.artist
+                artist=post_data.artist,
             )
 
-            if success:
+            if dl_info.get("ok"):
                 post_data.downloaded_files = [full_path]
-                if cover_path and os.path.exists(cover_path):
-                    post_data.user_pic = cover_path
-                return {"success": True, "data": post_data.to_dict()}
+                if not post_data.duration and dl_info.get("duration"):
+                    post_data.duration = float(dl_info["duration"])
+                tg_thumb = dl_info.get("thumb")
+                if tg_thumb and os.path.exists(tg_thumb):
+                    post_data.user_pic = tg_thumb
+                out_dict = post_data.to_dict()
+                out_dict["thumb"] = tg_thumb if (tg_thumb and os.path.exists(tg_thumb)) else None
+                return {"success": True, "data": out_dict}
             else:
-                if cover_path and os.path.exists(cover_path):
-                    try: os.remove(cover_path)
-                    except: pass
                 return {
                     "success": False,
                     "error": f"Gagal mengunduh lagu '{post_data.title}' oleh '{post_data.artist}'.",
@@ -483,6 +596,9 @@ class SpotifyScraper:
                         "yt-dlp", f"ytsearch1:{query}", "--dump-json", "--no-playlist",
                         "--remote-components", "ejs:github"
                     ]
+                    js_rt = _find_js_runtime()
+                    if js_rt:
+                        yt_meta_args.extend(["--js-runtimes", js_rt])
                     if self.cookie_file and os.path.exists(self.cookie_file):
                         yt_meta_args.extend(["--cookies", self.cookie_file])
                     proc = await asyncio.create_subprocess_exec(*yt_meta_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -510,42 +626,29 @@ class SpotifyScraper:
             filename = f"spotify_search_{safe_name}_{int(time.time())}.mp3"
             full_path = os.path.join(self.download_dir, filename)
 
-            cover_path = None
-            if cover_url:
-                cover_path = os.path.join(self.download_dir, f"cover_{safe_name}.jpg")
-                try:
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(cover_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                            if resp.status == 200:
-                                with open(cover_path, "wb") as f:
-                                    f.write(await resp.read())
-                except Exception:
-                    cover_path = None
-
             search_query = f"{artist} - {title}" if artist != "Spotify Artist" else query
-            success = await self._download_audio_stream(
+            dl_info = await self._download_audio_stream(
                 query=search_query,
                 dest_path=full_path,
-                cover_path=cover_path,
+                cover_url=cover_url or None,
                 title=title,
-                artist=artist
+                artist=artist,
             )
 
-            if success and os.path.exists(full_path) and os.path.getsize(full_path) > 10000:
+            if dl_info.get("ok") and os.path.exists(full_path) and os.path.getsize(full_path) > 10000:
+                tg_thumb = dl_info.get("thumb")
+                final_dur = duration or float(dl_info.get("duration") or 0)
                 return {
                     "success": True,
                     "data": {
                         "title": title,
                         "artist": artist,
-                        "duration": duration,
-                        "thumb": cover_path if (cover_path and os.path.exists(cover_path)) else None,
-                        "downloaded_files": [full_path]
+                        "duration": final_dur,
+                        "thumb": tg_thumb if (tg_thumb and os.path.exists(tg_thumb)) else None,
+                        "downloaded_files": [full_path],
                     }
                 }
             else:
-                if cover_path and os.path.exists(cover_path):
-                    try: os.remove(cover_path)
-                    except: pass
                 return {
                     "success": False,
                     "error": f"Lagu '{query}' tidak ditemukan atau gagal diunduh via Spotify."

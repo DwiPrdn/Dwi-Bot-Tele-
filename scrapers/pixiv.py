@@ -227,15 +227,26 @@ class PixivScraper:
         )
 
     async def _download_file(self, url: str, dest_path: str) -> bool:
-        """Mengunduh gambar dari i.pximg.net dengan header Referer yang diperlukan."""
+        """Mengunduh gambar/ugoira dari i.pximg.net via persistent 16-conn aria2c daemon (fallback aiohttp)."""
         headers = self._get_headers()
+        if self.cookies:
+            cookie_hdr = "; ".join(f"{k}={v}" for k, v in self.cookies.items() if v)
+            if cookie_hdr:
+                headers["Cookie"] = cookie_hdr
+        try:
+            ok = await aria2_download(url, dest_path, headers=headers, connections=16, timeout=60)
+            if ok and os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
+                return True
+        except Exception as e:
+            logger.warning(f"[Pixiv] aria2 download error untuk {url}: {e}, fallback aiohttp...")
+
         try:
             async with aiohttp.ClientSession(cookies=self.cookies) as session:
                 async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                     if resp.status == 200:
                         with open(dest_path, "wb") as f:
                             while True:
-                                chunk = await resp.content.read(65536)
+                                chunk = await resp.content.read(262144)
                                 if not chunk:
                                     break
                                 f.write(chunk)

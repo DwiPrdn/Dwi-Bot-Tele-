@@ -419,7 +419,10 @@ def filter_matches(trigger: str, message_text: str) -> bool:
 # ============================================================
 
 def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
-                         DB_FILTERS, DB_NOTES, DB_WELCOME):
+                         DB_FILTERS, DB_NOTES, DB_WELCOME, bot_username=None):
+    _bot_user = (bot_username or os.getenv("BOT_USERNAME", "Plendes_bot") or "Plendes_bot").lstrip("@").strip() or "Plendes_bot"
+    _bm = rf"(?:@{re.escape(_bot_user)})?"
+    _owner_set = set(OWNER_ID) if isinstance(OWNER_ID, (set, list, tuple)) else ({OWNER_ID} if OWNER_ID else set())
 
     async def require_admin(event, allow_private=True):
         if event.is_private:
@@ -429,14 +432,14 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
             return False
         if not event.is_group:
             return False
-        if event.sender_id != OWNER_ID and not await is_user_admin(app, event.chat_id, event.sender_id):
+        if event.sender_id not in _owner_set and not await is_user_admin(app, event.chat_id, event.sender_id):
             await event.reply("⛔ Perintah ini hanya dapat dijalankan oleh Admin grup.")
             return False
         return True
 
     # ---------------- FILTERS ----------------
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]filter(?:@\w+)?(?:\s+([\s\S]+))?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]filter{_bm}(?:\s+([\s\S]+))?$", re.I)))
     async def cmd_filter(event):
         if not await require_admin(event):
             return
@@ -511,7 +514,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         shown = ", ".join(f"<code>{html.escape(t)}</code>" for t in triggers)
         await event.reply(f"✅ Filter berhasil disimpan permanen untuk: {shown}", parse_mode="html")
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]stopall(?:@\w+)?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]stopall{_bm}\s*$", re.I)))
     async def cmd_stopall(event):
         if not await require_admin(event):
             return
@@ -524,7 +527,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         scope = "grup ini" if event.is_group else "chat ini"
         await event.reply(f"🗑️ Semua filter di {scope} sudah dihapus.")
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]stop(?:@\w+)?(?:\s+([\s\S]+))?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]stop{_bm}(?:\s+([\s\S]+))?$", re.I)))
     async def cmd_stop_filter(event):
         if not await require_admin(event):
             return
@@ -548,7 +551,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
             scope = "grup ini" if event.is_group else "chat ini"
             await event.reply(f"❌ Filter <code>{html.escape(trigger)}</code> tidak ditemukan di {scope}.", parse_mode="html")
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]filters(?:@\w+)?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]filters{_bm}\s*$", re.I)))
     async def cmd_list_filters(event):
         if not event.is_group and not event.is_private:
             return
@@ -595,7 +598,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
 
     # ---------------- NOTES ----------------
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]save(?:@\w+)?(?:\s+(\S+))?(?:\s+([\s\S]+))?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]save{_bm}(?:\s+(\S+))?(?:\s+([\s\S]+))?$", re.I)))
     async def cmd_save_note(event):
         if not await require_admin(event):
             return
@@ -689,7 +692,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
 
         await send_stored_media_or_text(event, event.chat_id, text, media_ref, reply_to=target_reply_id)
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]get(?:@\w+)?\s+(\S+)$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]get{_bm}\s+(\S+)\s*$", re.I)))
     async def cmd_get_note(event):
         if not event.is_group and not event.is_private:
             return
@@ -701,7 +704,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
             return
         await _deliver_note(event, event.pattern_match.group(1), silent_if_missing=True)
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]notes(?:@\w+)?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]notes{_bm}\s*$", re.I)))
     async def cmd_list_notes(event):
         if not event.is_group and not event.is_private:
             return
@@ -724,7 +727,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         else:
             await app.send_message(event.chat_id, text, parse_mode="html")
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]clear(?:@\w+)?\s+(\S+)$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]clear{_bm}\s+(\S+)\s*$", re.I)))
     async def cmd_clear_note(event):
         if not await require_admin(event):
             return
@@ -742,7 +745,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         else:
             await event.reply(f"❌ Note <code>{html.escape(name)}</code> tidak ditemukan.", parse_mode="html")
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!](?:notereply|notesreply|notes?\s+reply)(?:@\w+)?(?:\s+(on|off))?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!](?:notereply|notesreply|notes?\s+reply){_bm}(?:\s+(on|off))?\s*$", re.I)))
     async def cmd_notereply(event):
         if not await require_admin(event):
             return
@@ -771,17 +774,17 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
 
     # ---------------- WELCOME ----------------
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]welcome(?:@\w+)?(?:\s+(on|off|noformat))?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]welcome{_bm}(?:\s+(on|off|noformat))?\s*$", re.I)))
     async def cmd_welcome_toggle(event):
         if not event.is_group:
             return await event.reply("⚠️ Perintah ini cuma bisa dipakai di grup.")
-        arg = event.pattern_match.group(1)
+        arg = (event.pattern_match.group(1) or "").lower() or None
         db = load_db(DB_WELCOME)
         chat_key = str(event.chat_id)
         entry = db.get(chat_key, {"enabled": True, "type": "text", "text": DEFAULT_WELCOME, "chat_id": None, "msg_id": None})
 
         if arg in ("on", "off"):
-            if event.sender_id != OWNER_ID and not await is_user_admin(app, event.chat_id, event.sender_id):
+            if event.sender_id not in _owner_set and not await is_user_admin(app, event.chat_id, event.sender_id):
                 return await event.reply("⛔ Hanya Admin yang dapat mengubah pengaturan welcome.")
             entry["enabled"] = (arg == "on")
             db[chat_key] = entry
@@ -799,7 +802,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         media_ref = dict(entry) if entry.get("type") in ("media", "album") else None
         await send_stored_media_or_text(event, event.chat_id, rendered, media_ref)
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]setwelcome(?:@\w+)?(?:\s+([\s\S]+))?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]setwelcome{_bm}(?:\s+([\s\S]+))?$", re.I)))
     async def cmd_set_welcome(event):
         if not await require_admin(event, allow_private=False):
             return
@@ -864,7 +867,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         save_db(DB_WELCOME, db)
         await event.reply("✅ Welcome message disimpan permanen.")
 
-    @app.on(events.NewMessage(pattern=re.compile(r"^[/!]resetwelcome(?:@\w+)?$", re.I)))
+    @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]resetwelcome{_bm}\s*$", re.I)))
     async def cmd_reset_welcome(event):
         if not await require_admin(event, allow_private=False):
             return

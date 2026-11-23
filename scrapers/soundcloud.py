@@ -10,6 +10,7 @@ from dataclasses import dataclass, asdict
 from urllib.parse import urlparse
 import aiohttp
 from .aria2_dl import aria2_download
+from .youtube import prepare_audio_cover, _probe_audio_duration, YouTubeScraper
 
 logging.basicConfig(
     level=logging.INFO,
@@ -218,34 +219,142 @@ class SoundCloudScraper:
             duration=duration_s
         )
 
-    async def _download_audio(self, stream_url: str, dest_path: str, title: str, artist: str) -> bool:
-        """Download dan encode audio ke MP3 menggunakan ffmpeg (atau aria2 jika mp3 langsung)."""
+    async def _download_cover_art(self, artwork_url: Optional[str], prefix: str) -> tuple:
+        """Download SoundCloud artwork via aria2c (upgrade -large -> -t500x500) and prepare full + Telegram thumb."""
+        if not artwork_url or not str(artwork_url).startswith("http"):
+            return None, None
+        candidates = []
+        if "-large." in artwork_url:
+            candidates.append(artwork_url.replace("-large.", "-t500x500."))
+        candidates.append(artwork_url)
+
+        raw_img = os.path.join(self.download_dir, f"{prefix}_raw_cover.img")
+        for cand_url in candidates:
+            try:
+                ok = await aria2_download(cand_url, raw_img, headers={"User-Agent": "Mozilla/5.0"}, connections=4, timeout=15)
+                if ok and os.path.exists(raw_img) and os.path.getsize(raw_img) > 500:
+                    full_c, tg_t = await asyncio.to_thread(prepare_audio_cover, raw_img, self.download_dir, prefix)
+                    try:
+                        os.remove(raw_img)
+                    except OSError:
+                        pass
+                    if full_c or tg_t:
+                        return full_c, tg_t
+            except Exception:
+                pass
+        if os.path.exists(raw_img):
+            try:
+                os.remove(raw_img)
+            except OSError:
+                pass
+        return None, None
+
+    async def _download_audio(
+        self,
+        stream_url: str,
+        dest_path: str,
+        title: str,
+        artist: str,
+        artwork_url: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Download audio + cover art IN PARALLEL:
+        - Progressive direct streams: 16-connection aria2c daemon + instant FFmpeg MP3 remux/tag with embedded cover.
+        - HLS (.m3u8) streams: FFmpeg HLS pull in parallel with aria2c cover art + embedded ID3 cover.
+        """
         async with self.semaphore:
-            # Gunakan FFmpeg untuk mengunduh dan mengonversi stream (termasuk HLS) ke MP3 berkualitas 192k
-            cmd = [
-                "ffmpeg", "-y",
-                "-i", stream_url,
-                "-c:a", "libmp3lame",
-                "-b:a", "192k",
-                "-metadata", f"title={title}",
-                "-metadata", f"artist={artist}",
-                dest_path
-            ]
+            prefix = os.path.splitext(os.path.basename(dest_path))[0]
+            cover_task = asyncio.create_task(self._download_cover_art(artwork_url, prefix))
+            is_hls = (".m3u8" in stream_url.lower()) or ("/hls" in stream_url.lower()) or ("playlist" in stream_url.lower() and ".mp3" not in stream_url.lower())
+
+            raw_audio = f"{dest_path}.raw"
+            used_aria2 = False
+            if not is_hls:
+                dl_hdrs = dict(headers or {})
+                dl_hdrs.setdefault("User-Agent", "Mozilla/5.0")
+                ok_a = await aria2_download(stream_url, raw_audio, headers=dl_hdrs, connections=16, timeout=120)
+                if ok_a and os.path.exists(raw_audio) and os.path.getsize(raw_audio) > 4096:
+                    used_aria2 = True
+
+            full_cover, tg_thumb = await cover_task
+
+            input_src = raw_audio if used_aria2 else stream_url
+            is_raw_mp3 = False
+            if used_aria2:
+                try:
+                    with open(raw_audio, "rb") as f:
+                        head = f.read(16)
+                    if head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+                        is_raw_mp3 = True
+                except OSError:
+                    pass
+
+            def _build_cmd(with_cover: bool, copy_audio: bool) -> List[str]:
+                c = ["ffmpeg", "-y", "-i", input_src]
+                if with_cover and full_cover and os.path.exists(full_cover):
+                    c.extend([
+                        "-i", full_cover,
+                        "-map", "0:a", "-map", "1:0",
+                        "-c:v", "mjpeg",
+                        "-id3v2_version", "3",
+                        "-metadata:s:v", "title=Album cover",
+                        "-metadata:s:v", "comment=Cover (front)",
+                    ])
+                else:
+                    c.extend(["-map", "0:a", "-id3v2_version", "3"])
+                if copy_audio:
+                    c.extend(["-c:a", "copy"])
+                else:
+                    c.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
+                c.extend([
+                    "-metadata", f"title={title}",
+                    "-metadata", f"artist={artist}",
+                    dest_path,
+                ])
+                return c
+
+            ok = False
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    *cmd,
+                    *_build_cmd(with_cover=bool(full_cover), copy_audio=is_raw_mp3),
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL
+                    stderr=asyncio.subprocess.DEVNULL,
                 )
                 await proc.communicate()
-                return proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 0
+                ok = (proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 4096)
+                if not ok:
+                    # Fallback: full re-encode without cover if copy/cover failed
+                    proc2 = await asyncio.create_subprocess_exec(
+                        *_build_cmd(with_cover=False, copy_audio=False),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await proc2.communicate()
+                    ok = (proc2.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 4096)
             except Exception as e:
                 logger.error(f"[SoundCloud] FFmpeg error: {e}")
-                return False
+            finally:
+                for tmp_f in (raw_audio, full_cover):
+                    if tmp_f and os.path.exists(tmp_f):
+                        try:
+                            os.remove(tmp_f)
+                        except OSError:
+                            pass
+
+            if not ok:
+                if tg_thumb and os.path.exists(tg_thumb):
+                    try:
+                        os.remove(tg_thumb)
+                    except OSError:
+                        pass
+                return {"ok": False, "thumb": None}
+
+            return {"ok": True, "thumb": tg_thumb}
 
     async def download_post(self, url: str) -> Dict[str, Any]:
         """
-        Download lagu dari SoundCloud dan simpan dalam format MP3.
+        Download lagu dari SoundCloud dan simpan dalam format MP3 (aria2c + cover art).
         Returns:
             {"success": True, "data": SoundCloudPostData.to_dict()} atau
             {"success": False, "error": str, "error_type": str}
@@ -259,11 +368,24 @@ class SoundCloudScraper:
             stream_url = post_data.media_items[0].url
             title = post_data.caption.split('\n')[0].replace("🎵", "").strip()
 
-            success = await self._download_audio(stream_url, full_path, title=title, artist=post_data.username)
+            dl_res = await self._download_audio(
+                stream_url,
+                full_path,
+                title=title,
+                artist=post_data.username,
+                artwork_url=post_data.user_pic,
+            )
 
-            if success:
+            if dl_res.get("ok"):
                 post_data.downloaded_files = [full_path]
-                return {"success": True, "data": post_data.to_dict()}
+                if not post_data.duration:
+                    post_data.duration = float(await asyncio.to_thread(_probe_audio_duration, full_path))
+                tg_thumb = dl_res.get("thumb")
+                if tg_thumb and os.path.exists(tg_thumb):
+                    post_data.user_pic = tg_thumb
+                out_dict = post_data.to_dict()
+                out_dict["thumb"] = tg_thumb if (tg_thumb and os.path.exists(tg_thumb)) else None
+                return {"success": True, "data": out_dict}
             else:
                 return {"success": False, "error": "Gagal merender file MP3 dari SoundCloud.", "error_type": "DownloadError"}
 
@@ -271,3 +393,83 @@ class SoundCloudScraper:
             return {"success": False, "error": str(sce), "error_type": sce.__class__.__name__}
         except Exception as e:
             return {"success": False, "error": f"Internal error: {str(e)}", "error_type": "UnhandledException"}
+
+    async def search_and_download(self, query: str) -> Dict[str, Any]:
+        """Cari lagu di SoundCloud (scsearch1) lalu unduh via aria2c + embed cover art + metadata."""
+        os.makedirs(self.download_dir, exist_ok=True)
+        cmd = [
+            "yt-dlp",
+            f"scsearch1:{query}",
+            "--no-playlist",
+            "--no-warnings",
+            "--skip-download",
+            "-J",
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=35)
+            meta = None
+            if proc.returncode == 0 and stdout:
+                parsed = json.loads(stdout.decode("utf-8", errors="ignore"))
+                if isinstance(parsed, dict) and parsed.get("entries"):
+                    entries = [e for e in parsed["entries"] if isinstance(e, dict)]
+                    meta = entries[0] if entries else None
+                elif isinstance(parsed, dict):
+                    meta = parsed
+
+            if not meta:
+                return {"success": False, "error": "Tidak ada lagu ditemukan di SoundCloud."}
+
+            formats = [f for f in (meta.get("formats") or []) if "preview" not in str(f.get("format_id") or "").lower()]
+            if not formats:
+                formats = meta.get("formats") or []
+            chosen = YouTubeScraper._select_best_audio_stream(formats)
+            if not chosen and formats:
+                chosen = formats[-1]
+            if not chosen or not chosen.get("url"):
+                return {"success": False, "error": "Stream audio SoundCloud tidak ditemukan."}
+
+            raw_title = (meta.get("title") or "SoundCloud Track").strip()
+            artist = (meta.get("uploader") or meta.get("artist") or "SoundCloud").strip()
+            title = raw_title
+            if " - " in raw_title:
+                p0, p1 = raw_title.split(" - ", 1)
+                if not artist or artist.lower() == "soundcloud":
+                    artist = p0.strip()
+                title = p1.strip()
+            title = re.sub(r'\.(?:mp3|wav|flac|m4a|ogg)$', '', title, flags=re.IGNORECASE).strip() or title
+
+            track_id = str(meta.get("id") or int(time.time()))
+            safe_name = re.sub(r'[\\/*?:"<>|]', '', title).strip()[:70] or f"sc_{track_id}"
+            out_path = os.path.join(self.download_dir, f"{safe_name}.mp3")
+            artwork_url = YouTubeScraper._pick_best_thumbnail_url(meta)
+            duration_sec = int(meta.get("duration") or 0)
+
+            dl_res = await self._download_audio(
+                chosen["url"],
+                out_path,
+                title=title,
+                artist=artist,
+                artwork_url=artwork_url,
+                headers=dict(chosen.get("http_headers") or {}),
+            )
+            if not dl_res.get("ok"):
+                return {"success": False, "error": "Gagal mengunduh audio dari SoundCloud."}
+
+            if not duration_sec:
+                duration_sec = await asyncio.to_thread(_probe_audio_duration, out_path)
+
+            return {
+                "success": True,
+                "data": {
+                    "downloaded_files": [out_path],
+                    "thumb": dl_res.get("thumb"),
+                    "title": title,
+                    "artist": artist,
+                    "duration": duration_sec,
+                },
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}

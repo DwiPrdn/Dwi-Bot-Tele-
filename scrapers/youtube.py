@@ -44,6 +44,59 @@ def _find_js_runtime() -> Optional[str]:
     return None
 
 
+def _probe_audio_duration(file_path: str) -> int:
+    """Quick ffprobe duration fallback (seconds) when metadata duration is missing."""
+    import subprocess
+    try:
+        ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+        out = subprocess.check_output(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file_path],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        val = out.decode("utf-8", errors="ignore").strip()
+        return int(float(val)) if val else 0
+    except Exception:
+        return 0
+
+
+def prepare_audio_cover(src_path: Optional[str], out_dir: str, prefix: str = "cover") -> Tuple[Optional[str], Optional[str]]:
+    """
+    Convert any downloaded cover image (JPEG/PNG/WebP) into:
+      1) full_cover (.jpg): high-res baseline JPEG for embedding inside FLAC/MP3 tags.
+      2) tg_thumb (.jpg): Telegram-compliant <=320x320 JPEG (<200KB) for send_file(thumb=...).
+    Guarantees Telegram NEVER drops the music cover art due to WebP format or >200KB size.
+    """
+    if not src_path or not os.path.exists(src_path) or os.path.getsize(src_path) < 100:
+        return None, None
+    try:
+        from PIL import Image
+        os.makedirs(out_dir, exist_ok=True)
+        full_jpg = os.path.join(out_dir, f"{prefix}_full.jpg")
+        thumb_jpg = os.path.join(out_dir, f"{prefix}_thumb.jpg")
+        with Image.open(src_path) as im:
+            rgb = im.convert("RGB")
+            # Full-res cover (cap at 1280px so embedded FLAC/MP3 art stays crisp & reasonable)
+            full_im = rgb.copy()
+            if full_im.width > 1280 or full_im.height > 1280:
+                full_im.thumbnail((1280, 1280), getattr(Image, "Resampling", Image).LANCZOS)
+            full_im.save(full_jpg, "JPEG", quality=92, progressive=False)
+
+            # Telegram Bot API thumb requirement: JPEG, max 320x320, < 200KB
+            th_im = rgb.copy()
+            th_im.thumbnail((320, 320), getattr(Image, "Resampling", Image).LANCZOS)
+            th_im.save(thumb_jpg, "JPEG", quality=88, progressive=False)
+            if os.path.getsize(thumb_jpg) > 190 * 1024:
+                th_im.save(thumb_jpg, "JPEG", quality=75, progressive=False)
+
+        ok_full = full_jpg if (os.path.exists(full_jpg) and os.path.getsize(full_jpg) > 100) else None
+        ok_thumb = thumb_jpg if (os.path.exists(thumb_jpg) and os.path.getsize(thumb_jpg) > 100) else None
+        return ok_full, ok_thumb
+    except Exception as e:
+        logger.debug(f"[CoverPrep] Failed converting {src_path}: {e}")
+        return None, None
+
+
 def _normalize_resolution(res: Optional[str]) -> str:
     """Normalize resolution setting ('360', '480', '720', '1080', '1440', '2160', 'best')."""
     if not res:
@@ -809,6 +862,308 @@ class YouTubeScraper:
                 "like_count": like_count,
                 "reply_count": reply_count,
                 "downloaded_files": [final_mp4],
+            },
+        }
+
+    @staticmethod
+    def _select_best_audio_stream(formats: List[dict]) -> Optional[dict]:
+        """Pick highest-bitrate direct (non-HLS) audio stream; fallback to any direct stream with audio."""
+        if not formats:
+            return None
+
+        def _is_direct(f: dict) -> bool:
+            u = f.get("url") or ""
+            proto = (f.get("protocol") or "").lower()
+            if not u.startswith("http"):
+                return False
+            if "m3u8" in proto or "dash" in proto or ".m3u8" in u:
+                return False
+            return True
+
+        audio_only = []
+        progressive = []
+        for f in formats:
+            if not _is_direct(f):
+                continue
+            vcodec = f.get("vcodec") or "none"
+            acodec = f.get("acodec") or "none"
+            if acodec == "none":
+                continue
+            if vcodec == "none":
+                audio_only.append(f)
+            else:
+                progressive.append(f)
+
+        if audio_only:
+            audio_only.sort(
+                key=lambda f: (
+                    float(f.get("abr") or f.get("tbr") or 0),
+                    1 if (f.get("ext") or "").lower() in ("m4a", "mp4", "webm", "opus") else 0,
+                ),
+                reverse=True,
+            )
+            return audio_only[0]
+
+        if progressive:
+            progressive.sort(key=lambda f: float(f.get("abr") or f.get("tbr") or 0), reverse=True)
+            return progressive[0]
+
+        return None
+
+    @staticmethod
+    def _pick_best_thumbnail_url(meta: dict) -> Optional[str]:
+        """Select highest-resolution thumbnail URL from yt-dlp metadata."""
+        thumbs = meta.get("thumbnails") or []
+        best_url = None
+        best_score = -1
+        for t in thumbs:
+            if not isinstance(t, dict):
+                continue
+            u = t.get("url") or ""
+            if not u.startswith("http"):
+                continue
+            w = int(t.get("width") or 0)
+            h = int(t.get("height") or 0)
+            area = w * h
+            is_jpg = 1 if (".jpg" in u.lower() or ".jpeg" in u.lower()) else 0
+            # Prefer crisp high-res JPEG/WebP (Pillow converts both cleanly)
+            score = area * 2 + (is_jpg * 1000)
+            if score > best_score:
+                best_score = score
+                best_url = u
+        return best_url or meta.get("thumbnail")
+
+    @staticmethod
+    def _clean_music_meta(meta: dict, fallback_title: str = "YouTube Track") -> Tuple[str, str, int]:
+        raw_title = meta.get("track") or meta.get("title") or fallback_title
+        raw_artist = meta.get("artist") or meta.get("creator") or meta.get("uploader") or meta.get("channel") or ""
+
+        clean_t = re.sub(
+            r'(?i)\s*[\(\[\{]\s*(?:official\s*(?:music\s*)?(?:video|audio|mv|lyric(?:s)?(?:\s*video)?)|lyric(?:s)?\s*video|lyrics?|audio|video|visualizer|4k\s*remaster(?:ed)?|hd\s*remaster(?:ed)?|remaster(?:ed)?|hd|4k|hq)\s*[\)\]\}]',
+            '',
+            str(raw_title),
+        ).strip()
+        clean_t = re.sub(r'[\(\[\{]\s*[\)\]\}]', '', clean_t).strip()
+
+        for sep in (" - ", " – "):
+            if sep in clean_t:
+                parts = clean_t.split(sep, 1)
+                artist_cand, title_cand = parts[0].strip(), parts[1].strip()
+                if not raw_artist or raw_artist.lower() in ("youtube", "unknown"):
+                    raw_artist = artist_cand
+                clean_t = title_cand
+                break
+
+        artist_clean = (raw_artist or "").strip() or "YouTube Artist"
+        title_clean = clean_t.strip() or str(raw_title).strip() or fallback_title
+        duration_sec = int(meta.get("duration") or 0)
+        return title_clean, artist_clean, duration_sec
+
+    async def download_audio_fast(
+        self,
+        url_or_query: str,
+        out_dir: Optional[str] = None,
+        audio_format: str = "flac",
+        progress_callback=None,
+    ) -> dict:
+        """
+        Ultra-fast YouTube audio downloader for /msc (supports direct URLs AND ytsearch1:<query>):
+        1. Single-shot yt-dlp -J metadata + direct googlevideo audio URL + cover URL (auto Deno/Node JS runtime).
+        2. Parallel 16-connection persistent aria2c download for audio stream + cover thumbnail simultaneously!
+        3. Pillow cover normalization (crisp embedded cover + guaranteed <=320x320 <200KB Telegram thumb).
+        4. Fast async FFmpeg conversion to FLAC or MP3 with embedded cover art & metadata.
+        """
+        target_dir = out_dir or self.download_dir
+        os.makedirs(target_dir, exist_ok=True)
+        t0 = time.monotonic()
+
+        # 1. Extract metadata (unwrap ytsearch1 entries automatically)
+        js_rt = _find_js_runtime()
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--skip-download",
+            "-J",
+            "--remote-components", "ejs:github",
+        ]
+        if js_rt:
+            cmd.extend(["--js-runtimes", js_rt])
+        if self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0:
+            cmd.extend(["--cookies", self.cookie_file])
+        cmd.append(url_or_query)
+
+        meta = None
+        last_err = "Gagal mengambil metadata audio YouTube."
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+            if proc.returncode == 0 and stdout:
+                parsed = json.loads(stdout.decode("utf-8", errors="ignore"))
+                if isinstance(parsed, dict) and parsed.get("entries"):
+                    entries = [e for e in parsed["entries"] if isinstance(e, dict)]
+                    meta = entries[0] if entries else None
+                elif isinstance(parsed, dict):
+                    meta = parsed
+            if not meta:
+                err_txt = stderr.decode("utf-8", errors="ignore").strip()
+                if err_txt:
+                    last_err = err_txt[-300:]
+        except asyncio.TimeoutError:
+            last_err = "Timeout mengambil metadata audio YouTube."
+        except Exception as e:
+            last_err = str(e)
+
+        if not meta or not meta.get("formats"):
+            return {"success": False, "error": last_err}
+
+        audio_fmt = self._select_best_audio_stream(meta.get("formats") or [])
+        if not audio_fmt or not audio_fmt.get("url"):
+            return {"success": False, "error": "Stream audio YouTube tidak ditemukan."}
+
+        vid_id = str(meta.get("id") or int(time.time()))
+        title_clean, artist_clean, duration_sec = self._clean_music_meta(meta)
+        album_artist = (meta.get("uploader") or meta.get("channel") or artist_clean).strip()
+        thumb_url = self._pick_best_thumbnail_url(meta)
+
+        a_ext = (audio_fmt.get("ext") or "webm").lower()
+        raw_audio = os.path.join(target_dir, f"yt_raw_{vid_id}.{a_ext}")
+        raw_thumb = os.path.join(target_dir, f"yt_raw_{vid_id}.img")
+        a_headers = dict(audio_fmt.get("http_headers") or {})
+
+        async def _emit(percent: float, speed: str, eta: str, stage: str = "downloading"):
+            if not progress_callback:
+                return
+            try:
+                res = progress_callback(percent=percent, speed=speed, eta=eta, stage=stage)
+                if asyncio.iscoroutine(res):
+                    await res
+            except TypeError:
+                try:
+                    res = progress_callback(percent=percent, speed=speed, eta=eta)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        async def _on_audio_prog(percent=0.0, speed="-- MB/s", eta="--:--", done_bytes=0, speed_bps=0, **_kw):
+            if done_bytes <= 0 and speed_bps <= 0:
+                return
+            await _emit(float(percent), str(speed), str(eta), stage="downloading")
+
+        # 2. Download audio stream + cover art IN PARALLEL via persistent 16-conn aria2c!
+        t_dl = time.monotonic()
+        dl_jobs = [
+            aria2_download(
+                audio_fmt["url"],
+                raw_audio,
+                headers=a_headers,
+                connections=16,
+                timeout=120,
+                progress_callback=_on_audio_prog if progress_callback else None,
+                emit_interval=0.25,
+            )
+        ]
+        if thumb_url:
+            dl_jobs.append(
+                aria2_download(
+                    thumb_url,
+                    raw_thumb,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    connections=4,
+                    timeout=20,
+                )
+            )
+        dl_res = await asyncio.gather(*dl_jobs, return_exceptions=True)
+        dt_dl = time.monotonic() - t_dl
+
+        if not (dl_res[0] is True and os.path.exists(raw_audio) and os.path.getsize(raw_audio) > 1024):
+            return {"success": False, "error": "Gagal mengunduh stream audio YouTube via aria2."}
+
+        raw_mb = os.path.getsize(raw_audio) / 1048576.0
+        dl_speed_str = f"{raw_mb / max(dt_dl, 0.01):.1f}MB/s"
+        await _emit(100.0, dl_speed_str, "00:00", stage="converting")
+
+        # 3. Prepare crisp embedded cover + guaranteed <=320x320 Telegram thumb JPEG
+        full_cover, tg_thumb = None, None
+        if thumb_url and len(dl_res) > 1 and dl_res[1] is True and os.path.exists(raw_thumb):
+            full_cover, tg_thumb = await asyncio.to_thread(prepare_audio_cover, raw_thumb, target_dir, f"yt_{vid_id}")
+            try:
+                os.remove(raw_thumb)
+            except OSError:
+                pass
+
+        # 4. Fast FFmpeg encode to FLAC or MP3 with embedded cover art + metadata
+        safe_title = re.sub(r'[\\/*?:"<>|]', '', title_clean).strip()[:80] or f"audio_{vid_id}"
+        ext_out = "mp3" if audio_format.lower() == "mp3" else "flac"
+        out_path = os.path.join(target_dir, f"{safe_title}.{ext_out}")
+
+        def _build_ffmpeg_args(with_cover: bool) -> List[str]:
+            args = ["-i", raw_audio]
+            if with_cover and full_cover and os.path.exists(full_cover):
+                args.extend(["-i", full_cover, "-map", "0:a", "-map", "1:0", "-c:v", "mjpeg"])
+                if ext_out == "mp3":
+                    args.extend([
+                        "-id3v2_version", "3",
+                        "-metadata:s:v", "title=Album cover",
+                        "-metadata:s:v", "comment=Cover (front)",
+                    ])
+                else:
+                    args.extend(["-disposition:v:0", "attached_pic"])
+            else:
+                args.extend(["-map", "0:a"])
+
+            if ext_out == "mp3":
+                args.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
+            else:
+                args.extend(["-c:a", "flac", "-compression_level", "5"])
+
+            args.extend([
+                "-metadata", f"title={title_clean}",
+                "-metadata", f"artist={artist_clean}",
+                "-metadata", f"album_artist={album_artist}",
+                out_path,
+            ])
+            return args
+
+        conv_ok = await self._run_ffmpeg(*_build_ffmpeg_args(with_cover=bool(full_cover)))
+        if not conv_ok and full_cover:
+            # Safety fallback: encode audio without embedded cover if image codec failed, Telegram thumb still attaches!
+            conv_ok = await self._run_ffmpeg(*_build_ffmpeg_args(with_cover=False))
+
+        for tmp_f in (raw_audio, full_cover):
+            if tmp_f and os.path.exists(tmp_f):
+                try:
+                    os.remove(tmp_f)
+                except OSError:
+                    pass
+
+        if not (conv_ok and os.path.exists(out_path) and os.path.getsize(out_path) > 4096):
+            return {"success": False, "error": f"Gagal mengonversi audio YouTube ke {ext_out.upper()}."}
+
+        if not duration_sec:
+            duration_sec = await asyncio.to_thread(_probe_audio_duration, out_path)
+
+        total_dt = time.monotonic() - t0
+        out_mb = os.path.getsize(out_path) / 1048576.0
+        logger.info(
+            f"[YouTube] Fast Audio OK ({ext_out.upper()}): {out_mb:.1f}MB "
+            f"(aria2={dt_dl:.2f}s = {dl_speed_str}, total={total_dt:.2f}s, thumb={'OK' if tg_thumb else 'NONE'})"
+        )
+        return {
+            "success": True,
+            "data": {
+                "downloaded_files": [out_path],
+                "thumb": tg_thumb,
+                "title": title_clean,
+                "artist": artist_clean,
+                "duration": duration_sec,
             },
         }
 
