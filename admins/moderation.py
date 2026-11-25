@@ -186,7 +186,7 @@ def render_fillings(text: str, user, chat_title: str) -> str:
     safe_first = first.replace('_', '\\_').replace('*', '\\*')
     safe_last = last.replace('_', '\\_').replace('*', '\\*')
     safe_fullname = fullname.replace('_', '\\_').replace('*', '\\*')
-    safe_username = f"@{username.replace('_', '\\_')}" if username else safe_fullname
+    safe_username = ("@" + username.replace('_', '\\_')) if username else safe_fullname
     safe_chatname = (chat_title or "grup ini").replace('_', '\\_').replace('*', '\\*')
 
     replacements = {
@@ -563,9 +563,19 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         listing = "\n".join(f"• <code>{html.escape(t)}</code>" for t in sorted(chat_filters))
         await event.reply(f"📋 <b>Filter aktif di {scope}:</b>\n{listing}", parse_mode="html")
 
+    def _is_mod_allowed(chat_id) -> bool:
+        try:
+            from core.permissions import check_group_permission
+            allowed, _ = check_group_permission(chat_id, "moderation")
+            return allowed
+        except Exception:
+            return True
+
     @app.on(events.NewMessage())
     async def filter_autoreply(event):
         if event.out or (not event.is_group and not event.is_private) or not event.raw_text:
+            return
+        if event.is_group and not _is_mod_allowed(event.chat_id):
             return
         if re.match(r"^[/!#]", event.raw_text):
             return
@@ -661,6 +671,8 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         await event.reply(f"✅ Note <code>{html.escape(name)}</code> tersimpan permanen. Ambil lagi pakai <code>/get {html.escape(name)}</code> atau <code>#{html.escape(name)}</code>.", parse_mode="html")
 
     async def _deliver_note(event, name, silent_if_missing=False):
+        if event.is_group and not _is_mod_allowed(event.chat_id):
+            return
         db = load_db(DB_NOTES)
         chat_key = str(event.chat_id)
         chat_data = db.get(chat_key, {})
@@ -670,10 +682,12 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
             return
 
         reply_setting = chat_data.get("__settings__", {}).get("reply", True)
+        if not reply_setting:
+            return
 
         note = chat_data.get(clean_name)
         if not note:
-            if silent_if_missing or not reply_setting:
+            if silent_if_missing:
                 return
             return await event.reply(f"❌ Note <code>{html.escape(name)}</code> tidak ditemukan.", parse_mode="html")
 
@@ -683,12 +697,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         media_ref = dict(note) if note.get("type") in ("media", "album") else None
 
         reply_msg = await event.get_reply_message()
-        if reply_msg:
-            target_reply_id = reply_msg.id
-        elif reply_setting:
-            target_reply_id = event.id
-        else:
-            target_reply_id = None
+        target_reply_id = reply_msg.id if reply_msg else event.id
 
         await send_stored_media_or_text(event, event.chat_id, text, media_ref, reply_to=target_reply_id)
 
@@ -708,24 +717,23 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
     async def cmd_list_notes(event):
         if not event.is_group and not event.is_private:
             return
+        if event.is_group and not _is_mod_allowed(event.chat_id):
+            return
         db = load_db(DB_NOTES)
         chat_key = str(event.chat_id)
         chat_data = db.get(chat_key, {})
         filtered = [n for n in chat_data if not n.startswith("__")]
         reply_setting = chat_data.get("__settings__", {}).get("reply", True)
+        if not reply_setting:
+            return
         scope = "grup ini" if event.is_group else "chat ini"
 
         if not filtered:
-            if not reply_setting:
-                return
             return await event.reply(f"ℹ️ Belum ada note di {scope}.")
 
         listing = "\n".join(f"• <code>#{html.escape(n)}</code>" for n in sorted(filtered))
         text = f"📋 <b>Note tersimpan di {scope}:</b>\n{listing}"
-        if reply_setting:
-            await event.reply(text, parse_mode="html")
-        else:
-            await app.send_message(event.chat_id, text, parse_mode="html")
+        await event.reply(text, parse_mode="html")
 
     @app.on(events.NewMessage(pattern=re.compile(rf"^[/!]clear{_bm}\s+(\S+)\s*$", re.I)))
     async def cmd_clear_note(event):
@@ -757,7 +765,7 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
 
         if not arg:
             current_status = settings.get("reply", True)
-            status_str = "AKTIF (membalas pesan pemanggil)" if current_status else "NONAKTIF (tanpa reply)"
+            status_str = "AKTIF (merespons #note, /get, /notes)" if current_status else "NONAKTIF (silent / tidak merespons note)"
             return await event.reply(
                 f"ℹ️ Status Note Reply saat ini: <b>{status_str}</b>\n\n"
                 "Gunakan <code>/notereply on</code> atau <code>/notereply off</code> untuk mengubahnya.",
@@ -768,9 +776,9 @@ def register_moderation(app, load_db, save_db, is_user_admin, OWNER_ID,
         settings["reply"] = new_val
         save_db(DB_NOTES, db)
         if new_val:
-            await event.reply("✅ Note Reply <b>diaktifkan</b>. Note akan membalas pesan pemanggil.", parse_mode="html")
+            await event.reply("✅ Note Reply <b>diaktifkan</b>. Bot akan kembali merespons <code>#note</code>, <code>/get</code>, dan <code>/notes</code>.", parse_mode="html")
         else:
-            await event.reply("✅ Note Reply <b>dinonaktifkan</b>. Note akan dikirim langsung tanpa membalas pesan.", parse_mode="html")
+            await event.reply("✅ Note Reply <b>dinonaktifkan</b>. Bot tidak akan merespons <code>#note</code>, <code>/get</code>, maupun <code>/notes</code> di chat ini.", parse_mode="html")
 
     # ---------------- WELCOME ----------------
 

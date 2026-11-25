@@ -90,7 +90,9 @@ EMOJI_FONT_CANDIDATES = [
     os.path.join(BASE_DIR, "fonts", "NotoColorEmoji.ttf"),
 ]
 
-_EMOJI_FONT_PATH: Optional[str] = next((p for p in EMOJI_FONT_CANDIDATES if os.path.exists(p)), None)
+from core.fonts import find_font as _find_sys_font
+
+_EMOJI_FONT_PATH: Optional[str] = _find_sys_font(EMOJI_FONT_CANDIDATES)
 _EMOJI_FONT_OBJ: Optional[ImageFont.FreeTypeFont] = None
 _EMOJI_GLYPH_CACHE: Dict[Tuple[str, int], Optional[Image.Image]] = {}
 _FALLBACK_FONT_CACHE: Dict[Tuple[str, int, bool], Optional[ImageFont.FreeTypeFont]] = {}
@@ -114,14 +116,14 @@ _SCRIPT_RE = re.compile(
 
 def _get_font(size: int = 24, bold: bool = False) -> ImageFont.ImageFont:
     cands = LATIN_BOLD_CANDIDATES if bold else LATIN_REG_CANDIDATES
-    for path in cands:
-        if os.path.exists(path):
-            try:
-                f = ImageFont.truetype(path, size)
-                f._is_bold_hint = bold  # type: ignore[attr-defined]
-                return f
-            except Exception:
-                pass
+    hit = _find_sys_font(cands)
+    if hit:
+        try:
+            f = ImageFont.truetype(hit, size)
+            f._is_bold_hint = bold  # type: ignore[attr-defined]
+            return f
+        except Exception:
+            pass
     return ImageFont.load_default()
 
 
@@ -135,14 +137,14 @@ def _get_script_font(kind: str, size: int, bold: bool = False) -> Optional[Image
         cands = SYM_BOLD_CANDIDATES if bold else SYM_REG_CANDIDATES
     else:
         cands = CJK_CANDIDATES
-    for path in cands:
-        if os.path.exists(path):
-            try:
-                f = ImageFont.truetype(path, size)
-                _FALLBACK_FONT_CACHE[key] = f
-                return f
-            except Exception:
-                pass
+    hit = _find_sys_font(cands)
+    if hit:
+        try:
+            f = ImageFont.truetype(hit, size)
+            _FALLBACK_FONT_CACHE[key] = f
+            return f
+        except Exception:
+            pass
     _FALLBACK_FONT_CACHE[key] = None
     return None
 

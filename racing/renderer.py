@@ -15,9 +15,11 @@ F1_BLACK = "racing/fonts/Formula1-Black.woff2"
 MGP_DISPLAY = "racing/fonts/MotoGP-Display-Bold.ttf"
 MGP_DISPLAY_WOFF2 = "racing/fonts/MotoGP-Display-Bold.woff2"
 
-SYS_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-SYS_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-SYS_COND_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf"
+from core.fonts import find_font as _find_sys_font
+
+SYS_BOLD = _find_sys_font(["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Inter-Bold.otf"]) or "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+SYS_REG = _find_sys_font(["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Inter-Regular.otf"]) or "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+SYS_COND_BOLD = _find_sys_font(["DejaVuSansCondensed-Bold.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf"]) or "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf"
 
 # Team Colors
 F1_TEAM_COLORS: Dict[str, str] = {

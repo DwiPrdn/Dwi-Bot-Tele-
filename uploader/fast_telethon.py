@@ -10,6 +10,7 @@ import logging
 import hashlib
 import weakref
 import subprocess
+from typing import Optional
 
 from telethon import utils
 from telethon.errors import FloodWaitError, FileMigrateError

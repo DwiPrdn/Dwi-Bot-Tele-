@@ -1,0 +1,743 @@
+"""Music downloader, search & Shazam identification (/msc)."""
+import os
+import re
+import json
+import html
+import time
+import shutil
+import asyncio
+from typing import Dict, Any
+from telethon import events, Button
+from telethon.tl.types import DocumentAttributeAudio
+
+from core import bootstrap
+from core.config import (
+    app,
+    DBBOT,
+    user_downloading,
+    user_searches,
+    user_msc_queries,
+    cmd_pat,
+    logger,
+)
+from core.db import get_yt_cookies_args
+from core.formatting import format_progress_status, progress_upload
+from uploader import fast_telethon
+from scrapers.youtube import YouTubeScraper
+from scrapers.soundcloud import SoundCloudScraper
+from scrapers.spotify import SpotifyScraper
+
+HAS_SHAZAM = bootstrap.HAS_SHAZAM
+Shazam = bootstrap.Shazam
+
+async def download_and_send_spotify_audio(event, msg, uid, url):
+    dl_dir = f"{DBBOT}downloads/msc_spot_{uid}_{int(time.time() * 1000)}"
+    os.makedirs(dl_dir, exist_ok=True)
+    scraper = SpotifyScraper(download_dir=dl_dir, cookie_file=f"{DBBOT}cookies/cookies.txt")
+    try:
+        res = await scraper.download_post(url)
+        if not res.get("success") or not res.get("data", {}).get("downloaded_files"):
+            err = res.get("error", "Gagal mengunduh audio Spotify.")
+            return await msg.edit(f"❌ **Gagal download Spotify:**\n`{err}`", parse_mode='md')
+
+        post_data = res["data"]
+        audio_file = post_data["downloaded_files"][0]
+        title_spot = post_data.get("title") or "Spotify Track"
+        artist_spot = post_data.get("artist") or "Spotify Artist"
+        duration_sec = int(post_data.get("duration") or 0)
+        caption_final = f"🎵 <b>{html.escape(title_spot)}</b>\n👤 <b>@{html.escape(artist_spot)}</b>\n\nDownloaded via /msc (Spotify) @Plendes_bot"
+
+        thumb_file = post_data.get("thumb") or post_data.get("user_pic")
+        if thumb_file and not os.path.exists(thumb_file):
+            thumb_file = None
+
+        upload_start = time.time()
+        uploaded_audio = await fast_telethon.fast_upload(
+            app,
+            audio_file,
+            progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
+        )
+        await app.send_file(
+            msg.chat_id,
+            file=uploaded_audio,
+            thumb=thumb_file,
+            caption=caption_final,
+            parse_mode='html',
+            attributes=[
+                DocumentAttributeAudio(
+                    duration=duration_sec,
+                    title=title_spot,
+                    performer=artist_spot
+                )
+            ]
+        )
+        await msg.delete()
+    except Exception as e:
+        logger.error(f"[MSC Spotify] Error: {e}", exc_info=True)
+        await msg.edit(f"❌ Error sistem MSC Spotify: `{str(e)[:80]}`")
+    finally:
+        shutil.rmtree(dl_dir, ignore_errors=True)
+
+async def download_and_send_soundcloud_audio(event, msg, uid, url):
+    dl_dir = f"{DBBOT}downloads/msc_sc_{uid}_{int(time.time() * 1000)}"
+    os.makedirs(dl_dir, exist_ok=True)
+    scraper = SoundCloudScraper(download_dir=dl_dir)
+    try:
+        res = await scraper.download_post(url)
+        if not res.get("success") or not res.get("data", {}).get("downloaded_files"):
+            err = res.get("error", "Gagal mengunduh audio SoundCloud.")
+            return await msg.edit(f"❌ **Gagal download SoundCloud:**\n`{err}`", parse_mode='md')
+
+        post_data = res["data"]
+        audio_file = post_data["downloaded_files"][0]
+        title_line = post_data.get('caption', '').splitlines()[0] if post_data.get('caption') else 'SoundCloud Track'
+        title_sc = title_line.replace('🎵', '').strip() or "SoundCloud Track"
+        artist_sc = post_data.get('username') or "SoundCloud Artist"
+        duration_sec = int(post_data.get("duration") or 0)
+        caption_final = f"🎵 <b>{html.escape(title_sc)}</b>\n👤 <b>@{html.escape(artist_sc)}</b>\n\nDownloaded via /msc (SoundCloud) @Plendes_bot"
+
+        thumb_file = post_data.get("thumb") or post_data.get("user_pic")
+        if thumb_file and not os.path.exists(thumb_file):
+            thumb_file = None
+
+        upload_start = time.time()
+        uploaded_audio = await fast_telethon.fast_upload(
+            app,
+            audio_file,
+            progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
+        )
+        await app.send_file(
+            msg.chat_id,
+            file=uploaded_audio,
+            thumb=thumb_file,
+            caption=caption_final,
+            parse_mode='html',
+            attributes=[
+                DocumentAttributeAudio(
+                    duration=duration_sec,
+                    title=title_sc,
+                    performer=artist_sc
+                )
+            ]
+        )
+        await msg.delete()
+    except Exception as e:
+        logger.error(f"[MSC SoundCloud] Error: {e}", exc_info=True)
+        await msg.edit(f"❌ Error sistem MSC SoundCloud: `{str(e)[:80]}`")
+    finally:
+        shutil.rmtree(dl_dir, ignore_errors=True)
+
+def _make_msc_audio_progress_cb(msg, action_dl: str = "📥 Downloading YouTube Audio...", action_conv: str = "⏳ `Download Selesai!`\n\n🎧 **SEKARANG LAGI CONVERT KE FLAC...**"):
+    """Non-blocking progress callback helper for aria2c /msc audio downloads."""
+    last_edit = [0.0]
+    last_stage = [""]
+    edit_lock = asyncio.Lock()
+
+    def _on_prog(percent=0.0, speed="-- MB/s", eta="--:--", stage="downloading", **_kw):
+        now = time.time()
+        stage_changed = (stage != last_stage[0])
+        is_done = float(percent) >= 100.0
+        if not stage_changed and not is_done and (now - last_edit[0] < 1.8):
+            return
+        last_edit[0] = now
+        last_stage[0] = stage
+        if stage == "converting":
+            txt, pm = action_conv, "md"
+        else:
+            txt = format_progress_status(
+                action=action_dl,
+                speed=str(speed or "-- MB/s"),
+                eta=str(eta or "--:--"),
+                percent=float(percent),
+            )
+            pm = None
+
+        async def _do_edit(force: bool = stage_changed or is_done):
+            if not force and edit_lock.locked():
+                return
+            async with edit_lock:
+                try:
+                    if pm:
+                        await msg.edit(txt, parse_mode=pm, buttons=None)
+                    else:
+                        await msg.edit(txt, buttons=None)
+                except Exception:
+                    pass
+
+        asyncio.ensure_future(_do_edit())
+
+    return _on_prog
+
+async def download_and_send_youtube_audio(event, msg, uid, url):
+    dl_dir = f"{DBBOT}downloads/msc_yt_{uid}_{int(time.time() * 1000)}"
+    os.makedirs(dl_dir, exist_ok=True)
+    try:
+        await msg.edit(
+            format_progress_status(action="📥 Downloading YouTube Audio...", speed="-- MB/s", eta="--:--", percent=0.0),
+            buttons=None,
+        )
+        yt_cookie = f"{DBBOT}cookies/cookies.txt"
+        sc = YouTubeScraper(download_dir=dl_dir, cookie_file=yt_cookie if os.path.exists(yt_cookie) else None)
+        res = await sc.download_audio_fast(
+            url,
+            out_dir=dl_dir,
+            audio_format="flac",
+            progress_callback=_make_msc_audio_progress_cb(msg),
+        )
+
+        if res.get("success") and res.get("data", {}).get("downloaded_files"):
+            post_data = res["data"]
+            actual_flac = post_data["downloaded_files"][0]
+            actual_thumb = post_data.get("thumb")
+            if actual_thumb and not os.path.exists(actual_thumb):
+                actual_thumb = None
+
+            title_clean = post_data.get("title") or "YouTube Track"
+            artist_clean = post_data.get("artist") or "YouTube Artist"
+            duration_sec = int(post_data.get("duration") or 0)
+
+            upload_start = time.time()
+            if hasattr(progress_upload, "last_updates"):
+                progress_upload.last_updates.pop(getattr(msg, 'id', 0), None)
+            uploaded_turbo = await fast_telethon.fast_upload(
+                app,
+                actual_flac,
+                progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
+            )
+
+            caption_final = f"🎵 <b>{html.escape(title_clean)}</b>\n👤 <b>@{html.escape(artist_clean)}</b>\n\nDownloaded via /msc (YouTube) @Plendes_bot"
+
+            await app.send_file(
+                msg.chat_id,
+                file=uploaded_turbo,
+                thumb=actual_thumb,
+                caption=caption_final,
+                parse_mode='html',
+                attributes=[
+                    DocumentAttributeAudio(
+                        duration=duration_sec,
+                        title=title_clean,
+                        performer=artist_clean
+                    )
+                ],
+                part_size_kb=512,
+            )
+            await msg.delete()
+        else:
+            reason = res.get("error") or "Gagal mengambil audio YouTube."
+            await msg.edit(f"❌ **Gagal convert ke FLAC!**\nCek log:\n`{str(reason)[-500:]}`", parse_mode='md')
+
+    except Exception as e:
+        logger.error(f"[MSC YouTube] Error: {e}", exc_info=True)
+        await msg.edit(f"❌ Error sistem MSC YouTube: `{str(e)[:80]}`")
+    finally:
+        shutil.rmtree(dl_dir, ignore_errors=True)
+
+async def search_and_download_soundcloud(query: str, dl_dir: str) -> Dict[str, Any]:
+    """Cari lagu di SoundCloud dan download sebagai MP3 via aria2c dengan cover art dan metadata."""
+    os.makedirs(dl_dir, exist_ok=True)
+    sc = SoundCloudScraper(download_dir=dl_dir)
+    return await sc.search_and_download(query)
+
+async def search_and_download_youtube(query: str, dl_dir: str, msg=None) -> Dict[str, Any]:
+    """Cari lagu di YouTube (top 1) dan download sebagai FLAC via aria2c dengan thumbnail dan metadata."""
+    os.makedirs(dl_dir, exist_ok=True)
+    yt_cookie = f"{DBBOT}cookies/cookies.txt"
+    sc = YouTubeScraper(download_dir=dl_dir, cookie_file=yt_cookie if os.path.exists(yt_cookie) else None)
+    cb = _make_msc_audio_progress_cb(msg) if msg else None
+    return await sc.download_audio_fast(f"ytsearch1:{query}", out_dir=dl_dir, audio_format="flac", progress_callback=cb)
+
+async def execute_music_download_with_fallback(msg, uid: int, query: str, start_platform: str = "spotify"):
+    """
+    Eksekusi pencarian & download musik dengan multi-tier fallback:
+    - spotify -> soundcloud -> youtube
+    - soundcloud -> youtube
+    """
+    chat_id = msg.chat_id
+    dl_dir = f"{DBBOT}downloads/msc_auto_{uid}_{int(time.time() * 1000)}"
+    os.makedirs(dl_dir, exist_ok=True)
+
+    try:
+        if start_platform == "spotify":
+            try:
+                await msg.edit(f"🟢 `Mencari & mengunduh '{query}' via Spotify...`", buttons=None, parse_mode='md')
+            except Exception: pass
+
+            scraper = SpotifyScraper(download_dir=dl_dir, cookie_file=f"{DBBOT}cookies/cookies.txt")
+            res_spot = await scraper.search_and_download(query)
+            if res_spot.get("success") and res_spot.get("data", {}).get("downloaded_files"):
+                post_data = res_spot["data"]
+                audio_file = post_data["downloaded_files"][0]
+                thumb_file = post_data.get("thumb")
+                if thumb_file and not os.path.exists(thumb_file):
+                    thumb_file = None
+                title_spot = post_data.get("title") or "Spotify Track"
+                artist_spot = post_data.get("artist") or "Spotify Artist"
+                duration_sec = int(post_data.get("duration") or 0)
+                caption_final = f"🎵 <b>{html.escape(title_spot)}</b>\n👤 <b>@{html.escape(artist_spot)}</b>\n\nDownloaded via /msc (Spotify) @Plendes_bot"
+
+                upload_start = time.time()
+                uploaded_audio = await fast_telethon.fast_upload(
+                    app,
+                    audio_file,
+                    progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
+                )
+                await app.send_file(
+                    chat_id,
+                    file=uploaded_audio,
+                    thumb=thumb_file,
+                    caption=caption_final,
+                    parse_mode='html',
+                    attributes=[
+                        DocumentAttributeAudio(
+                            duration=duration_sec,
+                            title=title_spot,
+                            performer=artist_spot
+                        )
+                    ]
+                )
+                await msg.delete()
+                return
+
+            try:
+                await msg.edit(f"⚠️ `Spotify gagal menemukan lagu. Mencoba SoundCloud...`", buttons=None, parse_mode='md')
+            except Exception: pass
+            start_platform = "soundcloud"
+
+        if start_platform == "soundcloud":
+            try:
+                await msg.edit(f"🟠 `Mencari & mengunduh '{query}' via SoundCloud...`", buttons=None, parse_mode='md')
+            except Exception: pass
+
+            res_sc = await search_and_download_soundcloud(query, dl_dir)
+            if res_sc.get("success") and res_sc.get("data", {}).get("downloaded_files"):
+                post_data = res_sc["data"]
+                audio_file = post_data["downloaded_files"][0]
+                thumb_file = post_data.get("thumb")
+                if thumb_file and not os.path.exists(thumb_file):
+                    thumb_file = None
+                title_sc = post_data.get("title") or "SoundCloud Track"
+                artist_sc = post_data.get("artist") or "SoundCloud Artist"
+                duration_sec = int(post_data.get("duration") or 0)
+                caption_final = f"🎵 <b>{html.escape(title_sc)}</b>\n👤 <b>@{html.escape(artist_sc)}</b>\n\nDownloaded via /msc (SoundCloud) @Plendes_bot"
+
+                upload_start = time.time()
+                uploaded_audio = await fast_telethon.fast_upload(
+                    app,
+                    audio_file,
+                    progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
+                )
+                await app.send_file(
+                    chat_id,
+                    file=uploaded_audio,
+                    thumb=thumb_file,
+                    caption=caption_final,
+                    parse_mode='html',
+                    attributes=[
+                        DocumentAttributeAudio(
+                            duration=duration_sec,
+                            title=title_sc,
+                            performer=artist_sc
+                        )
+                    ]
+                )
+                await msg.delete()
+                return
+
+            try:
+                await msg.edit(f"⚠️ `SoundCloud gagal menemukan lagu. Mencoba YouTube...`", buttons=None, parse_mode='md')
+            except Exception: pass
+            start_platform = "youtube"
+
+        if start_platform == "youtube":
+            try:
+                await msg.edit(f"🔴 `Mencari & mengunduh '{query}' via YouTube...`", buttons=None, parse_mode='md')
+            except Exception: pass
+
+            res_yt = await search_and_download_youtube(query, dl_dir, msg=msg)
+            if res_yt.get("success") and res_yt.get("data", {}).get("downloaded_files"):
+                post_data = res_yt["data"]
+                audio_file = post_data["downloaded_files"][0]
+                thumb_file = post_data.get("thumb")
+                if thumb_file and not os.path.exists(thumb_file):
+                    thumb_file = None
+                title_yt = post_data.get("title") or "YouTube Track"
+                artist_yt = post_data.get("artist") or "YouTube"
+                duration_sec = int(post_data.get("duration") or 0)
+                caption_final = f"🎵 <b>{html.escape(title_yt)}</b>\n👤 <b>@{html.escape(artist_yt)}</b>\n\nDownloaded via /msc (YouTube) @Plendes_bot"
+
+                upload_start = time.time()
+                uploaded_audio = await fast_telethon.fast_upload(
+                    app,
+                    audio_file,
+                    progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
+                )
+                await app.send_file(
+                    chat_id,
+                    file=uploaded_audio,
+                    thumb=thumb_file,
+                    caption=caption_final,
+                    parse_mode='html',
+                    attributes=[
+                        DocumentAttributeAudio(
+                            duration=duration_sec,
+                            title=title_yt,
+                            performer=artist_yt
+                        )
+                    ]
+                )
+                await msg.delete()
+                return
+            else:
+                await msg.edit(f"❌ **Gagal download musik:**\n`Semua platform (Spotify, SoundCloud, YouTube) gagal menemukan lagu '{query}'.`", buttons=None)
+
+    except Exception as e:
+        logger.error(f"[MSC Fallback] Error: {e}", exc_info=True)
+        await msg.edit(f"❌ Error sistem MSC: `{str(e)[:100]}`", buttons=None)
+    finally:
+        shutil.rmtree(dl_dir, ignore_errors=True)
+
+async def process_music_search(event, msg, uid, query):
+    from scrapers.youtube import _find_js_runtime
+    js_rt = _find_js_runtime()
+    yt_args = [
+        "yt-dlp", f"ytsearch10:{query}", "--flat-playlist", "--dump-json", "--ignore-errors",
+        "--remote-components", "ejs:github",
+        *(["--js-runtimes", js_rt] if js_rt else []),
+        *get_yt_cookies_args()
+    ]
+    
+    try:
+        proc = await asyncio.create_subprocess_exec(*yt_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        stdout, _ = await proc.communicate()
+
+        results = []
+        for line in stdout.decode('utf-8', errors='ignore').splitlines():
+            if not line.strip() or not line.startswith('{'): continue
+            try:
+                info = json.loads(line)
+                dur = info.get("duration")
+                duration_sec = 0
+                if isinstance(dur, (int, float)):
+                    duration_sec = int(dur)
+                    mins, secs = divmod(duration_sec, 60)
+                    dur_str = f"{mins}:{secs:02d}"
+                else:
+                    dur_str = info.get("duration_string", "??:??")
+
+                results.append({
+                    "id": info.get("id"), 
+                    "title": info.get("title", "Judul Ga Jelas"), 
+                    "duration": dur_str,
+                    "duration_sec": duration_sec,
+                    "uploader": info.get("uploader", "Unknown Artist")
+                })
+            except: pass
+
+        if not results:
+            return await msg.edit("❌ Waduh, lagunya nggak ketemu Ngab.")
+
+        user_searches[uid] = {"query": query, "results": results}
+        await render_search_page(msg, uid, 0)
+
+    except Exception as e:
+        logger.error(f"Error pencarian: {e}", exc_info=True)
+        await msg.edit(f"❌ Error pencarian: `{str(e)[:100]}`")
+
+async def render_search_page(msg, uid, page):
+    data = user_searches.get(uid)
+    if not data:
+        return await msg.edit("❌ Sesi pencarian kedaluwarsa, cari ulang ya Ngab.")
+    
+    results = data["results"]
+    query = data["query"]
+    
+    start_idx = page * 5
+    end_idx = start_idx + 5
+    current_results = results[start_idx:end_idx]
+    
+    text_msg = f"🎵 **Hasil pencarian:** `{query}`\n\n"
+    for i, res in enumerate(current_results, start=start_idx + 1):
+        text_msg += f"**{i}. {res['title']}**\n"
+        text_msg += f"👤 Artist: `{res['uploader']}` | ⏱ `{res['duration']}`\n\n"
+    
+    text_msg += f"*(Halaman {page + 1}/{(len(results)-1)//5 + 1}) - Pilih nomor lagunya:*"
+
+    buttons = []
+    row = []
+    for i, res in enumerate(current_results, start=start_idx + 1):
+        row.append(Button.inline(str(i), data=f"dlmusic_{uid}_{res['id']}"))
+    buttons.append(row)
+    
+    nav_row = []
+    if page > 0: nav_row.append(Button.inline("⬅️ Prev", data=f"mscpage_{uid}_{page-1}"))
+    if end_idx < len(results): nav_row.append(Button.inline("Next ➡️", data=f"mscpage_{uid}_{page+1}"))
+    if nav_row: buttons.append(nav_row)
+
+    await msg.edit(text_msg, buttons=buttons, parse_mode='md')
+
+def register_music(app):
+    @app.on(events.NewMessage(pattern=cmd_pat("msc", r"(?:\s+([\s\S]*))?")))
+    async def cmd_music(event):
+        uid = event.sender_id
+        raw_arg = (event.pattern_match.group(1) or "").strip()
+        args = event.text.split()
+        reply = await event.get_reply_message()
+
+        is_media_reply = False
+        if reply and not raw_arg:
+            if reply.video or reply.audio or reply.voice or getattr(reply, 'video_note', None) or getattr(reply, 'gif', None):
+                is_media_reply = True
+            elif getattr(reply, 'document', None) and getattr(reply, 'file', None) and getattr(reply.file, 'mime_type', None):
+                m_type = reply.file.mime_type.lower()
+                if any(t in m_type for t in ['audio', 'video', 'ogg']):
+                    is_media_reply = True
+
+        if is_media_reply:
+            msg = await event.reply("🧠 `Lagi nyari dan nyocokin...`", parse_mode='md')
+            temp_dir = f"{DBBOT}downloads/msc_{uid}_{int(time.time() * 1000)}"
+            os.makedirs(temp_dir, exist_ok=True)
+            raw_media = os.path.join(temp_dir, f"raw_{uid}")
+            temp_audio = os.path.join(temp_dir, f"audio_{uid}.mp3")
+
+            try:
+                raw_media_path = await reply.download_media(file=raw_media)
+                if not raw_media_path or not os.path.exists(raw_media_path):
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    return await msg.edit("❌ `Gagal mengunduh media dari pesan Telegram.`")
+
+                conv_proc = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-y", "-i", raw_media_path,
+                    "-t", "30", "-vn", "-ar", "44100", "-ac", "2", "-b:a", "192k",
+                    temp_audio,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL
+                )
+                await conv_proc.communicate()
+
+                if not os.path.exists(temp_audio) or os.path.getsize(temp_audio) == 0:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    return await msg.edit("❌ `Media ini tidak memiliki trek audio atau file audio kosong.`")
+
+                if not HAS_SHAZAM or not Shazam:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    return await msg.edit("❌ `Modul Shazam tidak aktif di sistem bot.`", parse_mode='md')
+
+                shazam_inst = None
+                shazam_answer = None
+                try:
+                    shazam_inst = Shazam()
+                    hasil_shazam = await asyncio.wait_for(shazam_inst.recognize(temp_audio), timeout=25.0)
+
+                    if hasil_shazam and isinstance(hasil_shazam, dict):
+                        track = hasil_shazam.get('track')
+                        if track:
+                            judul = track.get('title', '').strip()
+                            artis = track.get('subtitle', '').strip()
+                            shazam_answer = f"{judul} {artis}".strip()
+                except Exception as e:
+                    logger.error(f"[Shazam] Error saat mengenali audio: {e}", exc_info=True)
+                finally:
+                    if shazam_inst and hasattr(shazam_inst, 'close'):
+                        try:
+                            await shazam_inst.close()
+                        except Exception:
+                            pass
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+
+                if not shazam_answer:
+                    return await msg.edit("❌ `Shazam tidak dapat mengenali lagu dari audio ini. Pastikan audionya jelas tanpa banyak noise/obrolan!`", parse_mode='md')
+
+                await msg.edit(f"💡 **Shazam:** `\"{shazam_answer}\"`\n🔍 `Lanjut nyari ke YouTube...`", parse_mode='md')
+                return await process_music_search(event, msg, uid, shazam_answer)
+
+            except Exception as e:
+                logger.error(f"Error sistem MSC: {e}", exc_info=True)
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                return await msg.edit(f"❌ `Error sistem Ngab: {str(e)}`")
+
+        url_candidate = ""
+        m_url = re.search(r'((?:https?://)?(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s]*)?)', raw_arg)
+        if m_url:
+            cand = m_url.group(1)
+            if any(d in cand.lower() for d in ["spotify.com", "spotify.link", "spoti.fi", "soundcloud.com", "snd.sc", "youtube.com", "youtu.be", "music.youtube.com"]) or cand.startswith("http://") or cand.startswith("https://"):
+                url_candidate = cand
+        elif reply and reply.text:
+            m_url_reply = re.search(r'((?:https?://)?(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s]*)?)', reply.text)
+            if m_url_reply:
+                cand = m_url_reply.group(1)
+                if any(d in cand.lower() for d in ["spotify.com", "spotify.link", "spoti.fi", "soundcloud.com", "snd.sc", "youtube.com", "youtu.be", "music.youtube.com"]) or cand.startswith("http://") or cand.startswith("https://"):
+                    url_candidate = cand
+
+        if url_candidate:
+            if not url_candidate.startswith("http://") and not url_candidate.startswith("https://"):
+                url_candidate = "https://" + url_candidate
+
+            u_lower = url_candidate.lower()
+            if any(d in u_lower for d in ["spotify.com", "spotify.link", "spoti.fi"]):
+                msg = await event.reply("⏳ `Nyari dan download lagu dari Spotify...`", parse_mode='md')
+                return await download_and_send_spotify_audio(event, msg, uid, url_candidate)
+
+            if any(d in u_lower for d in ["soundcloud.com", "on.soundcloud.com", "snd.sc"]):
+                msg = await event.reply("⏳ `Nyari dan download audio dari SoundCloud...`", parse_mode='md')
+                return await download_and_send_soundcloud_audio(event, msg, uid, url_candidate)
+
+            if any(d in u_lower for d in ["youtube.com", "youtu.be"]):
+                msg = await event.reply("⏳ `Nyari dan download audio dari YouTube...`", parse_mode='md')
+                return await download_and_send_youtube_audio(event, msg, uid, url_candidate)
+
+            msg = await event.reply("⏳ `Mengunduh audio dari link...`", parse_mode='md')
+            return await download_and_send_youtube_audio(event, msg, uid, url_candidate)
+
+        if not raw_arg:
+            return await event.reply(
+                "🎧 **Fitur Download & Pencarian Musik /msc**\n━━━━━━━━━━━━━━━━━━━━\n"
+                "• **Cari lagu:** `/msc bernadya untungnya`\n"
+                "• **Download link:** `/msc <link Spotify / YouTube / SoundCloud>`\n"
+                "• **Deteksi audio:** Balas audio/video dengan `/msc`",
+                parse_mode='md'
+            )
+
+        query = raw_arg
+        user_msc_queries[uid] = query
+        kb = [
+            [
+                Button.inline("🟢 Spotify", data=f"mscplat_{uid}_spotify"),
+                Button.inline("🟠 SoundCloud", data=f"mscplat_{uid}_soundcloud")
+            ],
+            [
+                Button.inline("🔴 YouTube", data=f"mscplat_{uid}_youtube"),
+                Button.inline("❌ Batal", data=f"mscplat_{uid}_cancel")
+            ]
+        ]
+        await event.reply(
+            f"🎧 **Pilih Platform Download Musik:**\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔍 **Lagu:** `{query}`\n\n"
+            f"Silakan pilih sumber platform audio yang diinginkan:\n"
+            f"• *Spotify & SoundCloud otomatis fallback ke platform berikutnya jika lagu tidak ditemukan.*",
+            buttons=kb,
+            parse_mode='md'
+        )
+    @app.on(events.CallbackQuery(pattern=rb"^mscplat_(\d+)_(.*)"))
+    async def cb_msc_platform(event):
+        uid_owner = int(event.pattern_match.group(1).decode())
+        action = event.pattern_match.group(2).decode()
+
+        if event.sender_id != uid_owner:
+            return await event.answer("⚠️ Lu siapa anjir, jangan sok asik! Cari lagu sendiri sana.", alert=True)
+
+        if action == "cancel":
+            user_msc_queries.pop(uid_owner, None)
+            await event.answer("Dibatalkan.")
+            msg = await event.get_message()
+            return await msg.edit("❌ **Pencarian musik dibatalkan.**", buttons=None, parse_mode='md')
+
+        query = user_msc_queries.get(uid_owner)
+        if not query:
+            return await event.answer("⚠️ Sesi pencarian telah kedaluwarsa, silakan cari ulang dengan /msc <judul>", alert=True)
+
+        msg = await event.get_message()
+
+        if action == "youtube":
+            await event.answer("Mencari di YouTube...")
+            await msg.edit(f"🔍 `Nyari 10 hasil di YouTube buat '{query}'...`", buttons=None, parse_mode='md')
+            return await process_music_search(event, msg, uid_owner, query)
+
+        if action in ("spotify", "soundcloud"):
+            await event.answer(f"Memproses {action.title()}...")
+            return await execute_music_download_with_fallback(msg, uid_owner, query, start_platform=action)
+    @app.on(events.CallbackQuery(pattern=rb"^mscpage_(\d+)_(\d+)"))
+    async def cb_mscpage(event):
+        uid_pemilik = int(event.pattern_match.group(1).decode())
+        page = int(event.pattern_match.group(2).decode())
+
+        if event.sender_id != uid_pemilik:
+            return await event.answer("⚠️ Lu siapa anjir, jangan sok asik! Suruh botnya nyari sendiri sana.", alert=True)
+
+        msg = await event.get_message()   
+        await render_search_page(msg, uid_pemilik, page)
+        await event.answer()
+    @app.on(events.CallbackQuery(pattern=rb"^dlmusic_(\d+)_(.*)"))
+    async def cb_dlmusic(event):
+        uid = int(event.pattern_match.group(1).decode())
+        video_id = event.pattern_match.group(2).decode()
+
+        if event.sender_id != uid:
+            return await event.answer("⚠️ Bikin pencarian sendiri Ngab, ini punya orang!", alert=True)
+
+        try:
+            await event.answer("STARTING DOWNLOADING...")
+            url = f"https://youtu.be/{video_id}"
+            dl_dir = f"{DBBOT}downloads/{uid}/{video_id}"
+            if not os.path.exists(dl_dir): os.makedirs(dl_dir, exist_ok=True)
+
+            msg = await event.get_message()
+            await msg.edit(
+                format_progress_status(action="📥 Downloading Audio...", speed="-- MB/s", eta="--:--", percent=0.0),
+                buttons=None,
+            )
+
+            yt_cookie = f"{DBBOT}cookies/cookies.txt"
+            sc = YouTubeScraper(download_dir=dl_dir, cookie_file=yt_cookie if os.path.exists(yt_cookie) else None)
+            res = await sc.download_audio_fast(
+                url,
+                out_dir=dl_dir,
+                audio_format="flac",
+                progress_callback=_make_msc_audio_progress_cb(msg, action_dl="📥 Downloading Audio..."),
+            )
+
+            if res.get("success") and res.get("data", {}).get("downloaded_files"):
+                post_data = res["data"]
+                actual_flac = post_data["downloaded_files"][0]
+                actual_thumb = post_data.get("thumb")
+                if actual_thumb and not os.path.exists(actual_thumb):
+                    actual_thumb = None
+                msg.last_edit = 0
+
+                data_pencarian = user_searches.get(uid, {}).get("results", [])
+                info_lagu = next((lagu for lagu in data_pencarian if lagu["id"] == video_id), None)
+                artis_tele = info_lagu["uploader"] if info_lagu else "YouTube"
+                judul_tele = info_lagu["title"] if info_lagu else "Unknown Title"
+                dur_sec = info_lagu.get("duration_sec", 0) if info_lagu else 0
+
+                title_clean = post_data.get("title") or judul_tele
+                artist_clean = post_data.get("artist") or artis_tele
+                duration_sec = int(post_data.get("duration") or dur_sec or 0)
+
+                upload_start = time.time()
+                if hasattr(progress_upload, "last_updates"):
+                    progress_upload.last_updates.pop(getattr(msg, 'id', 0), None)
+
+                uploaded_audio_turbo = await fast_telethon.fast_upload(
+                    app,
+                    actual_flac,
+                    progress_callback=lambda c, t: progress_upload(c, t, msg, upload_start)
+                )
+
+                caption_final = f"🎵 <b>{html.escape(title_clean)}</b>\n👤 <b>@{html.escape(artist_clean)}</b>\n\nDownloaded via /msc (YouTube) @Plendes_bot"
+
+                await app.send_file(
+                    msg.chat_id,
+                    file=uploaded_audio_turbo,
+                    thumb=actual_thumb,
+                    caption=caption_final,
+                    parse_mode='html',
+                    buttons=None,
+                    attributes=[
+                        DocumentAttributeAudio(duration=duration_sec, title=title_clean, performer=artist_clean)
+                    ],
+                    part_size_kb=512,
+                )
+                await msg.delete()
+            else:
+                reason = res.get("error") or "Gagal mengunduh audio YouTube."
+                await msg.edit(f"❌ **Gagal convert ke FLAC!**\nCek log ini:\n`{str(reason)[-500:]}`", parse_mode='md')
+
+        except Exception as e:
+            logger.error(f"Error Sistem Music: {e}", exc_info=True)
+            await event.edit(f"❌ Error Sistem Music: `{str(e)[:100]}`")
+        finally:
+            user_downloading.pop(uid, None)
+            if os.path.exists(dl_dir):
+                shutil.rmtree(dl_dir, ignore_errors=True)

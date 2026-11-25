@@ -25,11 +25,14 @@ def _find_js_runtime() -> Optional[str]:
     """
     candidates = [
         ("deno", shutil.which("deno")),
-        ("deno", "/home/whyuxxx/.deno/bin/deno"),
+        ("deno", os.path.expanduser("~/.deno/bin/deno")),
         ("deno", "/root/.deno/bin/deno"),
         ("deno", "/usr/local/bin/deno"),
+        ("deno", "/usr/bin/deno"),
+        *[("deno", p) for p in sorted(glob.glob("/home/*/.deno/bin/deno"))],
         ("bun", shutil.which("bun")),
-        ("bun", "/home/whyuxxx/.bun/bin/bun"),
+        ("bun", os.path.expanduser("~/.bun/bin/bun")),
+        *[("bun", p) for p in sorted(glob.glob("/home/*/.bun/bin/bun"))],
         ("node", shutil.which("node")),
         ("node", "/usr/bin/node"),
         ("node", "/usr/local/bin/node"),

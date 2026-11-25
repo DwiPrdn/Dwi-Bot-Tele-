@@ -406,6 +406,12 @@ def register_verify(app, load_db, save_db, is_user_admin, OWNER_ID,
         if not (event.user_joined or event.user_added):
             return
         chat_id = event.chat_id
+        try:
+            from core.permissions import check_group_permission
+            if not check_group_permission(chat_id, "moderation")[0]:
+                return
+        except Exception:
+            pass
         settings = load_db(DB_VERIFY_SETTINGS)
         verify_enabled = settings.get(str(chat_id), {}).get("enabled", False)
 
