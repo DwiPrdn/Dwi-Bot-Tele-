@@ -223,6 +223,8 @@ class SpotifyScraper:
             "--no-playlist",
             "--no-warnings",
             "--skip-download",
+            "--ignore-no-formats-error",
+            "-f", "bestaudio/best",
             "-J",
             "--remote-components", "ejs:github",
         ]

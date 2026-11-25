@@ -4767,6 +4767,8 @@ async def universal_downloader_handler(event):
 
                     pass
 
+            from scrapers.youtube import _find_js_runtime
+            js_rt_dl = _find_js_runtime()
             yt_args = [
                 "yt-dlp", 
                 "--no-playlist", "--newline", "--no-colors",
@@ -4776,6 +4778,7 @@ async def universal_downloader_handler(event):
                 "--merge-output-format", "mp4",
                 "--write-info-json",             
                 "--remote-components", "ejs:github",
+                *(["--js-runtimes", js_rt_dl] if js_rt_dl else []),
                 *get_yt_cookies_args(),
                 "-o", file_path, url
             ]
@@ -7196,17 +7199,19 @@ async def _terminal_send_file(entity, file_path, caption_text=None, reply_to=Non
     file_size = os.path.getsize(file_path)
     print_tree_item("\033[36m⠇\033[0m", "Uploading", f"{os.path.basename(file_path)} · {humanize_bytes(file_size)}", "Sending media file...")
 
-    if file_size > 20 * 1024 * 1024:
+    if is_video or file_size > 20 * 1024 * 1024:
         try:
-            uploaded = await fast_telethon.fast_upload(app, file_path)
-            sent = await app.send_file(
+            sent_list = await fast_telethon.fast_send_media_group(
+                app,
                 entity,
-                file=uploaded,
+                files=[file_path],
                 caption=caption_text or None,
+                parse_mode=None,
+                supports_streaming=is_video,
                 reply_to=reply_to,
-                supports_streaming=is_video
             )
-            return sent
+            if sent_list:
+                return sent_list[0]
         except Exception as e:
             logger.warning(f"Fast upload gagal ({e}), beralih ke upload standar...")
 

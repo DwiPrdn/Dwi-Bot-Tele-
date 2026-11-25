@@ -545,13 +545,19 @@ class YouTubeScraper:
             if f.get("vcodec") not in (None, "none") and f.get("height")
         ]
 
-        # Rank audio: prefer m4a/aac (direct -c copy into mp4) with highest abr
+        # Rank audio: prefer original/default language track first (avoid foreign auto-dubs),
+        # then m4a/aac (direct -c copy into mp4), then highest abr
         def _audio_rank(f: dict):
             ext = (f.get("ext") or "").lower()
             acodec = (f.get("acodec") or "").lower()
+            note = (f.get("format_note") or "").lower()
+            lang_pref = f.get("language_preference")
+            is_orig = 2 if ("original" in note or "default" in note) else (
+                1 if (lang_pref is None or lang_pref >= 0) else 0
+            )
             is_aac = 1 if (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) else 0
             abr = float(f.get("abr") or f.get("tbr") or 0)
-            return (is_aac, abr)
+            return (is_orig, is_aac, abr)
 
         best_audio = max(audio_streams, key=_audio_rank) if audio_streams else None
         audio_size = int((best_audio.get("filesize") or best_audio.get("filesize_approx") or 0)) if best_audio else 0
@@ -607,6 +613,7 @@ class YouTubeScraper:
             "--no-playlist",
             "--no-warnings",
             "--skip-download",
+            "--ignore-no-formats-error",
             "-J",
             "--remote-components", "ejs:github",
         ]
@@ -617,8 +624,10 @@ class YouTubeScraper:
         has_cookies = bool(self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0)
         if has_cookies:
             attempts.append(base_cmd + ["--cookies", self.cookie_file, url])
+            attempts.append(base_cmd + ["--cookies", self.cookie_file, "--extractor-args", "youtube:player_client=tv,web_safari,web", url])
         else:
             attempts.append(base_cmd + [url])
+            attempts.append(base_cmd + ["--extractor-args", "youtube:player_client=tv,web_safari,web", url])
 
         last_err = "Gagal mengambil metadata YouTube."
         for cmd in attempts:
@@ -631,7 +640,13 @@ class YouTubeScraper:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
                 if proc.returncode == 0 and stdout:
                     meta = json.loads(stdout.decode("utf-8", errors="ignore"))
-                    if isinstance(meta, dict) and meta.get("formats"):
+                    fmts = meta.get("formats") if isinstance(meta, dict) else None
+                    has_media = bool(fmts and any(
+                        isinstance(f, dict) and f.get("url") and f.get("ext") not in ("mhtml", "vtt")
+                        and (f.get("vcodec") not in (None, "none") or f.get("acodec") not in (None, "none"))
+                        for f in fmts
+                    ))
+                    if has_media:
                         return meta, ""
                 err_txt = stderr.decode("utf-8", errors="ignore").strip()
                 if err_txt:
@@ -894,9 +909,19 @@ class YouTubeScraper:
             else:
                 progressive.append(f)
 
+        def _orig_pref(f: dict) -> int:
+            note = (f.get("format_note") or "").lower()
+            lang_pref = f.get("language_preference")
+            if "original" in note or "default" in note:
+                return 2
+            if lang_pref is None or lang_pref >= 0:
+                return 1
+            return 0
+
         if audio_only:
             audio_only.sort(
                 key=lambda f: (
+                    _orig_pref(f),
                     float(f.get("abr") or f.get("tbr") or 0),
                     1 if (f.get("ext") or "").lower() in ("m4a", "mp4", "webm", "opus") else 0,
                 ),
@@ -905,7 +930,7 @@ class YouTubeScraper:
             return audio_only[0]
 
         if progressive:
-            progressive.sort(key=lambda f: float(f.get("abr") or f.get("tbr") or 0), reverse=True)
+            progressive.sort(key=lambda f: (_orig_pref(f), float(f.get("abr") or f.get("tbr") or 0)), reverse=True)
             return progressive[0]
 
         return None
@@ -979,51 +1004,61 @@ class YouTubeScraper:
 
         # 1. Extract metadata (unwrap ytsearch1 entries automatically)
         js_rt = _find_js_runtime()
-        cmd = [
+        base_cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
             "--skip-download",
+            "--ignore-no-formats-error",
+            "-f", "bestaudio/best",
             "-J",
             "--remote-components", "ejs:github",
         ]
         if js_rt:
-            cmd.extend(["--js-runtimes", js_rt])
+            base_cmd.extend(["--js-runtimes", js_rt])
         if self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0:
-            cmd.extend(["--cookies", self.cookie_file])
-        cmd.append(url_or_query)
+            base_cmd.extend(["--cookies", self.cookie_file])
+
+        attempts = [
+            base_cmd + [url_or_query],
+            base_cmd + ["--extractor-args", "youtube:player_client=tv,web_safari,web", url_or_query],
+        ]
 
         meta = None
+        audio_fmt = None
         last_err = "Gagal mengambil metadata audio YouTube."
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
-            if proc.returncode == 0 and stdout:
-                parsed = json.loads(stdout.decode("utf-8", errors="ignore"))
-                if isinstance(parsed, dict) and parsed.get("entries"):
-                    entries = [e for e in parsed["entries"] if isinstance(e, dict)]
-                    meta = entries[0] if entries else None
-                elif isinstance(parsed, dict):
-                    meta = parsed
-            if not meta:
+        for cmd in attempts:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+                if proc.returncode == 0 and stdout:
+                    parsed = json.loads(stdout.decode("utf-8", errors="ignore"))
+                    cand = None
+                    if isinstance(parsed, dict) and parsed.get("entries"):
+                        entries = [e for e in parsed["entries"] if isinstance(e, dict)]
+                        cand = entries[0] if entries else None
+                    elif isinstance(parsed, dict):
+                        cand = parsed
+                    if cand and cand.get("formats"):
+                        af = self._select_best_audio_stream(cand.get("formats") or [])
+                        if af and af.get("url"):
+                            meta = cand
+                            audio_fmt = af
+                            break
                 err_txt = stderr.decode("utf-8", errors="ignore").strip()
                 if err_txt:
                     last_err = err_txt[-300:]
-        except asyncio.TimeoutError:
-            last_err = "Timeout mengambil metadata audio YouTube."
-        except Exception as e:
-            last_err = str(e)
+            except asyncio.TimeoutError:
+                last_err = "Timeout mengambil metadata audio YouTube."
+            except Exception as e:
+                last_err = str(e)
 
-        if not meta or not meta.get("formats"):
+        if not meta or not audio_fmt or not audio_fmt.get("url"):
             return {"success": False, "error": last_err}
-
-        audio_fmt = self._select_best_audio_stream(meta.get("formats") or [])
-        if not audio_fmt or not audio_fmt.get("url"):
-            return {"success": False, "error": "Stream audio YouTube tidak ditemukan."}
 
         vid_id = str(meta.get("id") or int(time.time()))
         title_clean, artist_clean, duration_sec = self._clean_music_meta(meta)
@@ -1065,7 +1100,7 @@ class YouTubeScraper:
                 raw_audio,
                 headers=a_headers,
                 connections=16,
-                timeout=120,
+                timeout=240,
                 progress_callback=_on_audio_prog if progress_callback else None,
                 emit_interval=0.25,
             )
@@ -1100,8 +1135,9 @@ class YouTubeScraper:
                 pass
 
         # 4. Fast FFmpeg encode to FLAC or MP3 with embedded cover art + metadata
+        # For very long mixes/full albums (> 60 min), use MP3 192k so output stays fast & well under Telegram's 2GB cap.
         safe_title = re.sub(r'[\\/*?:"<>|]', '', title_clean).strip()[:80] or f"audio_{vid_id}"
-        ext_out = "mp3" if audio_format.lower() == "mp3" else "flac"
+        ext_out = "mp3" if (audio_format.lower() == "mp3" or duration_sec > 3600) else "flac"
         out_path = os.path.join(target_dir, f"{safe_title}.{ext_out}")
 
         def _build_ffmpeg_args(with_cover: bool) -> List[str]:

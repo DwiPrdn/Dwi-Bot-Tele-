@@ -589,6 +589,82 @@ def get_video_attributes(file_path: str, supports_streaming: bool = True):
     return attrs, "video/mp4"
 
 
+def extract_video_thumbnail(file_path: str, duration: int = 0) -> str | None:
+    """
+    Ekstrak 1 frame thumbnail JPEG <=320x320 (<200KB) dari video secara sangat cepat
+    (~60-120ms menggunakan fast keyframe seek `-ss` sebelum `-i`).
+    BLOCKING: panggil lewat thread bersamaan dengan proses upload.
+    """
+    ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+    if not ffmpeg or not os.path.exists(ffmpeg):
+        return None
+
+    thumb_path = f"{file_path}_thumb_{random.getrandbits(32)}.jpg"
+    seek_sec = min(2.0, duration * 0.1) if duration >= 4 else (0.5 if duration >= 1 else 0.0)
+    vf = "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease"
+
+    for seek_try in (seek_sec, 0.0) if seek_sec > 0 else (0.0,):
+        try:
+            cmd = [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-ss", f"{seek_try:.2f}",
+                "-i", file_path,
+                "-frames:v", "1",
+                "-vf", vf,
+                "-q:v", "4",
+                "-f", "image2",
+                thumb_path,
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 200:
+                # Pastikan < 200KB (batas spesifikasi thumbnail Telegram)
+                if os.path.getsize(thumb_path) > 190 * 1024:
+                    cmd_small = [
+                        ffmpeg, "-y", "-loglevel", "error",
+                        "-i", thumb_path, "-q:v", "9", "-f", "image2", thumb_path + ".s.jpg"
+                    ]
+                    subprocess.run(cmd_small, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                    if os.path.exists(thumb_path + ".s.jpg") and os.path.getsize(thumb_path + ".s.jpg") > 200:
+                        os.replace(thumb_path + ".s.jpg", thumb_path)
+                    else:
+                        _remove_quietly(thumb_path + ".s.jpg")
+                return thumb_path
+        except Exception:
+            pass
+
+    _remove_quietly(thumb_path)
+    return None
+
+
+def _probe_video_and_thumb_sync(file_path: str, supports_streaming: bool = True):
+    """Gabungkan ffprobe metadata + ekstrak thumbnail video dalam 1 worker thread."""
+    attrs, mime = get_video_attributes(file_path, supports_streaming)
+    duration = 0
+    for a in attrs:
+        if isinstance(a, types.DocumentAttributeVideo):
+            duration = int(getattr(a, "duration", 0) or 0)
+            break
+    thumb_path = extract_video_thumbnail(file_path, duration=duration)
+    return attrs, mime, thumb_path
+
+
+async def _prepare_video_meta_and_thumb(client, file_path: str, supports_streaming: bool = True):
+    """
+    Jalankan ffprobe + ekstrak thumbnail + upload thumbnail (~15KB) secara paralel
+    sementara file video utama sedang di-upload -> 0.00s tambahan waktu upload!
+    """
+    attrs, mime, thumb_path = await asyncio.to_thread(_probe_video_and_thumb_sync, file_path, supports_streaming)
+    thumb_handle = None
+    if thumb_path:
+        try:
+            thumb_handle = await fast_upload(client, thumb_path, workers=1)
+        except Exception as e:
+            logger.debug(f"[FastTelethon] Upload video thumb gagal (non-fatal): {e}")
+        finally:
+            _remove_quietly(thumb_path)
+    return attrs, mime, thumb_handle
+
+
 def prepare_image_file(file_path: str):
     """
     Pastikan dimensi gambar <= 2560px dan size <= 10MB serta format kompatibel dengan Telegram photo.
@@ -629,9 +705,9 @@ def _remove_quietly(path):
             pass
 
 
-def _start_video_probe(file_path: str, supports_streaming: bool):
-    """Jalankan ffprobe di thread, bersamaan dengan proses upload."""
-    return asyncio.ensure_future(asyncio.to_thread(get_video_attributes, file_path, supports_streaming))
+def _start_video_probe(client, file_path: str, supports_streaming: bool):
+    """Jalankan ffprobe + ekstrak & upload thumbnail di background, bersamaan dengan proses upload video."""
+    return asyncio.ensure_future(_prepare_video_meta_and_thumb(client, file_path, supports_streaming))
 
 
 async def _upload_media_parallel(client, pool: _UploadPool, input_peer, uploaded_media):
@@ -659,15 +735,16 @@ async def _upload_media_parallel(client, pool: _UploadPool, input_peer, uploaded
 async def _upload_and_resolve(client, pool: _UploadPool, input_peer, f_path, supports_streaming, progress_cb, workers):
     """Upload satu file lalu resolve ke InputMediaPhoto / InputMediaDocument secara paralel via pool."""
     if is_video_file(f_path):
-        probe = _start_video_probe(f_path, supports_streaming)  # ffprobe paralel dengan upload
+        probe = _start_video_probe(client, f_path, supports_streaming)  # ffprobe + thumb paralel dengan upload
         try:
             handle = await fast_upload(client, f_path, workers=workers, progress_callback=progress_cb)
-            attrs, mime = await probe
+            attrs, mime, thumb_handle = await probe
         except BaseException:
             probe.cancel()
             raise
         uploaded_media = types.InputMediaUploadedDocument(
             file=handle,
+            thumb=thumb_handle,
             mime_type=mime or "video/mp4",
             attributes=attrs
         )
@@ -748,16 +825,21 @@ async def fast_send_media_group(
     if len(files) == 1:
         f = files[0]
         if is_video_file(f):
-            probe = _start_video_probe(f, supports_streaming)
+            probe = _start_video_probe(client, f, supports_streaming)
             try:
                 up_handle = await fast_upload(client, f, workers=workers, progress_callback=progress_callback)
-                attrs, mime = await probe
+                attrs, mime, thumb_handle = await probe
             except BaseException:
                 probe.cancel()
                 raise
+            uploaded_media = types.InputMediaUploadedDocument(
+                file=up_handle,
+                thumb=thumb_handle,
+                mime_type=mime or "video/mp4",
+                attributes=attrs,
+            )
             sent = await client.send_file(
-                entity, file=up_handle, caption=caption, parse_mode=parse_mode,
-                attributes=attrs, mime_type=mime, supports_streaming=supports_streaming,
+                entity, file=uploaded_media, caption=caption, parse_mode=parse_mode,
                 reply_to=reply_to, silent=silent
             )
         else:
