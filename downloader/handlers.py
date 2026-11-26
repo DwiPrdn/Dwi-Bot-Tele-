@@ -1221,7 +1221,13 @@ def register_downloader(app):
                             logger.error(f"Cache miss/error (Spotify): {cache_err}", exc_info=True)
 
                     await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping Spotify...`", parse_mode='md')
-                    result = await spotify_downloader.download_post(url)
+                    sp_kind, _sp_id, sp_resolved = await spotify_downloader.detect_url_type(url)
+                    if sp_kind in ("playlist", "album"):
+                        from music.handlers import send_spotify_collection_menu
+                        pl_msg = await event.reply(f"⏳ `Membaca daftar lagu {sp_kind} Spotify...`", parse_mode='md')
+                        await send_spotify_collection_menu(event, pl_msg, uid, sp_resolved, source_tag="Spotify")
+                        continue
+                    result = await spotify_downloader.download_post(sp_resolved)
                     if not result.get("success"):
                         await status_msg.edit(f"❌ **Gagal mengambil audio Spotify:**\n`{result.get('error')}`", parse_mode='md')
                         continue

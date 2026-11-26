@@ -84,6 +84,193 @@ class SpotifyScraper:
         self.cookie_file = cookie_file
         os.makedirs(self.download_dir, exist_ok=True)
 
+    async def detect_url_type(self, url: str) -> tuple:
+        """
+        Resolve short redirects (spotify.link / spoti.fi) and return (kind, item_id, resolved_url)
+        where kind is 'track', 'playlist', 'album', or 'unknown'.
+        """
+        resolved_url = await self._resolve_redirects(url)
+        parsed = urlparse(resolved_url)
+        parts = [p for p in parsed.path.strip('/').split('/') if p]
+        for kind in ("playlist", "album", "track"):
+            if kind in parts:
+                idx = parts.index(kind)
+                if idx + 1 < len(parts):
+                    item_id = parts[idx + 1].split('?')[0].split('&')[0]
+                    if item_id:
+                        return kind, item_id, resolved_url
+        return "unknown", "", resolved_url
+
+    async def fetch_track_cover(self, track_id: str, fallback_cover: str = "") -> str:
+        """Fetch official Spotify cover thumbnail for a single track via oEmbed (fast ~80ms)."""
+        if not track_id:
+            return fallback_cover
+        try:
+            oembed_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/track/{track_id}"
+            headers = {"User-Agent": USER_AGENTS[0]}
+            async with aiohttp.ClientSession() as session:
+                async with session.get(oembed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        thumb = data.get("thumbnail_url") or ""
+                        if thumb:
+                            return thumb
+        except Exception:
+            pass
+        return fallback_cover
+
+    async def get_collection_info(self, url: str) -> Dict[str, Any]:
+        """
+        Extract metadata and track list for a Spotify playlist or album
+        from open.spotify.com/embed/{playlist|album}/{id} (up to 100 tracks, no API key required).
+        """
+        kind, item_id, resolved_url = await self.detect_url_type(url)
+        if kind not in ("playlist", "album") or not item_id:
+            return {"success": False, "error": "URL bukan playlist atau album Spotify yang valid."}
+
+        embed_url = f"https://open.spotify.com/embed/{kind}/{item_id}"
+        headers = {
+            "User-Agent": USER_AGENTS[0],
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+        name = ""
+        owner = ""
+        cover_url = ""
+        tracks: List[Dict[str, Any]] = []
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status != 200:
+                        return {"success": False, "error": f"Spotify mengembalikan status HTTP {resp.status}."}
+                    html_txt = await resp.text()
+                    soup = BeautifulSoup(html_txt, "html.parser")
+                    next_script = soup.find("script", id="__NEXT_DATA__")
+                    if not next_script or not next_script.string:
+                        return {"success": False, "error": "Gagal membaca data playlist/album dari halaman Spotify."}
+
+                    next_data = json.loads(next_script.string)
+                    entity = (
+                        next_data.get("props", {})
+                        .get("pageProps", {})
+                        .get("state", {})
+                        .get("data", {})
+                        .get("entity", {})
+                    )
+                    if not entity:
+                        return {"success": False, "error": "Playlist/album Spotify tidak ditemukan atau bersifat privat."}
+
+                    name = (entity.get("name") or entity.get("title") or "").replace("\xa0", " ").strip()
+                    owner = (entity.get("subtitle") or "").replace("\xa0", " ").strip()
+
+                    # Extract HD cover art
+                    cov_sources = (entity.get("coverArt") or {}).get("sources") or []
+                    if cov_sources and isinstance(cov_sources, list):
+                        cover_url = cov_sources[-1].get("url") or cov_sources[0].get("url") or ""
+                    if not cover_url:
+                        vi_imgs = (entity.get("visualIdentity") or {}).get("image") or []
+                        if vi_imgs and isinstance(vi_imgs, list):
+                            cover_url = vi_imgs[-1].get("url") or vi_imgs[0].get("url") or ""
+
+                    raw_tracks = entity.get("trackList") or []
+                    for item in raw_tracks:
+                        if not isinstance(item, dict):
+                            continue
+                        t_title = (item.get("title") or "").replace("\xa0", " ").strip()
+                        t_artist = (item.get("subtitle") or "").replace("\xa0", " ").strip()
+                        if not t_title:
+                            continue
+                        uri = item.get("uri") or ""
+                        t_id = uri.split(":")[-1] if ":" in uri else (item.get("uid") or "")
+                        dur_ms = item.get("duration") or 0
+                        dur_sec = round(float(dur_ms) / 1000.0, 1) if dur_ms else 0.0
+                        tracks.append({
+                            "track_id": t_id,
+                            "title": t_title,
+                            "artist": t_artist or owner or "Spotify Artist",
+                            "duration": dur_sec,
+                            "url": f"https://open.spotify.com/track/{t_id}" if t_id else "",
+                        })
+
+                # Fallback cover via oEmbed (especially for albums)
+                if not cover_url:
+                    try:
+                        oe_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/{kind}/{item_id}"
+                        async with session.get(oe_url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as oe_resp:
+                            if oe_resp.status == 200:
+                                oe_data = await oe_resp.json()
+                                cover_url = oe_data.get("thumbnail_url") or ""
+                                name = name or (oe_data.get("title") or "").strip()
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.error(f"[Spotify] Error scraping {kind} {item_id}: {e}", exc_info=True)
+            return {"success": False, "error": f"Gagal mengambil {kind} Spotify: {str(e)[:120]}"}
+
+        if not tracks:
+            return {"success": False, "error": "Playlist/album kosong atau bersifat privat."}
+
+        return {
+            "success": True,
+            "data": {
+                "kind": kind,
+                "id": item_id,
+                "name": name or f"Spotify {kind.title()}",
+                "owner": owner or "Spotify",
+                "cover_url": cover_url,
+                "tracks": tracks,
+                "url": resolved_url,
+            },
+        }
+
+    async def download_collection_track(
+        self,
+        track_meta: Dict[str, Any],
+        dest_dir: Optional[str] = None,
+        fallback_cover: str = "",
+        index: int = 0,
+    ) -> Dict[str, Any]:
+        """Download a single track entry from a Spotify playlist/album as a tagged MP3 with cover art."""
+        out_dir = dest_dir or self.download_dir
+        os.makedirs(out_dir, exist_ok=True)
+        title = (track_meta.get("title") or "Spotify Track").strip()
+        artist = (track_meta.get("artist") or "Spotify Artist").strip()
+        track_id = track_meta.get("track_id") or f"tr_{index}_{int(time.time())}"
+        duration = float(track_meta.get("duration") or 0)
+
+        cover_url = track_meta.get("cover_url") or await self.fetch_track_cover(track_id, fallback_cover=fallback_cover)
+
+        safe_name = re.sub(r'[\\/*?:"<>|]', '', f"{artist} - {title}").strip()[:75] or f"spotify_{track_id}"
+        dest_path = os.path.join(out_dir, f"{safe_name}.mp3")
+        search_query = f"{artist} - {title}" if artist and artist != "Spotify Artist" else title
+
+        dl_info = await self._download_audio_stream(
+            query=search_query,
+            dest_path=dest_path,
+            cover_url=cover_url or None,
+            title=title,
+            artist=artist,
+        )
+        if dl_info.get("ok") and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000:
+            tg_thumb = dl_info.get("thumb")
+            final_dur = duration or float(dl_info.get("duration") or 0)
+            return {
+                "success": True,
+                "data": {
+                    "title": title,
+                    "artist": artist,
+                    "duration": final_dur,
+                    "thumb": tg_thumb if (tg_thumb and os.path.exists(tg_thumb)) else None,
+                    "downloaded_files": [dest_path],
+                },
+            }
+        return {
+            "success": False,
+            "error": f"Gagal mengunduh '{title}' oleh '{artist}'.",
+        }
+
     def extract_track_id(self, url: str) -> str:
         """Mengekstrak Spotify Track ID dari URL."""
         parsed = urlparse(url)
