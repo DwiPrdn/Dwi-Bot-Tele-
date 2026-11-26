@@ -28,7 +28,7 @@ from core.config import (
     logger,
 )
 from core.db import load_db, save_db, get_user_res, get_yt_cookies_args
-from core.permissions import check_group_permission
+from core.permissions import check_group_permission, should_notify_perm_block
 from core.formatting import format_progress_status, progress_upload
 from uploader import fast_telethon
 from scrapers.threads import ThreadsScraper
@@ -194,17 +194,19 @@ def register_downloader(app):
                     # jika sekadar share link biasa saat fitur nonaktif, abaikan secara diam-diam agar tidak spam.
                     bot_mention = f"@{bot_username}"
                     if is_explicit_dl or (bot_mention in raw_text.lower()):
-                        try:
-                            await event.reply(
-                                "⚠️ **FITUR DINONAKTIFKAN**\n"
-                                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                "Fitur **DOWNLOADER** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
-                                "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
-                                f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
-                                parse_mode='md'
-                            )
-                        except Exception:
-                            pass
+                        notify_key = "__group__" if reason == "group_disabled" else "downloader"
+                        if should_notify_perm_block(event.chat_id, notify_key):
+                            try:
+                                await event.reply(
+                                    "⚠️ **FITUR DINONAKTIFKAN**\n"
+                                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    "Fitur **DOWNLOADER** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
+                                    "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
+                                    f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                                    parse_mode='md'
+                                )
+                            except Exception:
+                                pass
                     return
 
         # Filter obrolan santai di Grup:

@@ -16,7 +16,7 @@ from core.config import (
     logger,
 )
 from core.db import load_db, save_db, get_saved_chats
-from core.permissions import COMMAND_TO_FEATURE, check_group_permission
+from core.permissions import COMMAND_TO_FEATURE, check_group_permission, should_notify_perm_block
 from admins.chat_memory import record_event_message
 
 def register_middleware(app):
@@ -91,39 +91,41 @@ def register_middleware(app):
 
             if not allowed:
                 if reason == "group_disabled":
-                    # Jika seluruh bot belum diizinkan di grup ini (hanya balas untuk perintah milik bot ini)
+                    # Jika seluruh bot belum diizinkan di grup ini (balas 1x per grup agar tidak spam)
                     if own_cmd_root:
-                        try:
-                            await event.reply(
-                                "⚠️ **AKSES GRUP BELUM DIIZINKAN**\n"
-                                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                f"Grup ini belum memiliki izin dari Owner untuk menggunakan bot **@{BOT_USERNAME}**.\n\n"
-                                "Silakan hubungi Owner bot untuk meminta perizinan penggunaan:\n"
-                                f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
-                                parse_mode='md'
-                            )
-                        except Exception:
-                            pass
+                        if should_notify_perm_block(event.chat_id, "__group__"):
+                            try:
+                                await event.reply(
+                                    "⚠️ **AKSES GRUP BELUM DIIZINKAN**\n"
+                                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"Grup ini belum memiliki izin dari Owner untuk menggunakan bot **@{BOT_USERNAME}**.\n\n"
+                                    "Silakan hubungi Owner bot untuk meminta perizinan penggunaan:\n"
+                                    f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                                    parse_mode='md'
+                                )
+                            except Exception:
+                                pass
                         raise events.StopPropagation
                     elif has_url:
                         # Link media di grup yang belum disetujui, abaikan secara diam-diam
                         raise events.StopPropagation
 
                 elif reason == "feature_disabled":
-                    # Fitur spesifik ini dimatikan di grup ini
+                    # Fitur spesifik ini dimatikan di grup ini (balas 1x per grup/fitur agar tidak spam)
                     feature_name = target_feature if target_feature != "all" else "Fitur ini"
                     if own_cmd_root:
-                        try:
-                            await event.reply(
-                                "⚠️ **FITUR DINONAKTIFKAN**\n"
-                                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                                f"Fitur **{feature_name.upper()}** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
-                                "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
-                                f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
-                                parse_mode='md'
-                            )
-                        except Exception:
-                            pass
+                        if should_notify_perm_block(event.chat_id, target_feature or "all"):
+                            try:
+                                await event.reply(
+                                    "⚠️ **FITUR DINONAKTIFKAN**\n"
+                                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                                    f"Fitur **{feature_name.upper()}** sedang dinonaktifkan di grup ini oleh pengelola bot.\n\n"
+                                    "Silakan hubungi Owner bot jika membutuhkan akses fitur ini:\n"
+                                    f"👤 **Owner:** [Hubungi Owner](tg://user?id={OWNER_ID})",
+                                    parse_mode='md'
+                                )
+                            except Exception:
+                                pass
                         raise events.StopPropagation
                     elif has_url:
                         raise events.StopPropagation

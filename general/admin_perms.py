@@ -20,6 +20,7 @@ from core.permissions import (
     parse_perm_tokens,
     load_group_perms,
     save_group_perms,
+    reset_perm_notifications,
 )
 
 def register_admin_perms(app):
@@ -228,6 +229,7 @@ def register_admin_perms(app):
                 perms[cid_str]["features"] = {f: True for f in ALL_FEATURES}
             else:
                 perms[cid_str]["features"] = {f: False for f in ALL_FEATURES}
+            reset_perm_notifications(perms, cid_str)
             save_group_perms(perms)
 
             status_icon = "🟢 **AKTIF (ON)**" if new_state else "🔴 **NONAKTIF (OFF)**"
@@ -260,6 +262,7 @@ def register_admin_perms(app):
                 for ft, st in exc_map.items():
                     perms[cid_str]["features"][ft] = st
 
+            reset_perm_notifications(perms, cid_str)
             save_group_perms(perms)
 
             lines = [
@@ -293,6 +296,7 @@ def register_admin_perms(app):
             for ft, st in feat_map.items():
                 perms[cid_str]["features"][ft] = st
 
+            reset_perm_notifications(perms, cid_str)
             save_group_perms(perms)
 
             if len(feat_map) == 1:

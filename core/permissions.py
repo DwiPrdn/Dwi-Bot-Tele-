@@ -258,6 +258,31 @@ def load_group_perms() -> dict:
 def save_group_perms(perms: dict):
     save_db(DB_GROUP_PERMS, perms)
 
+
+def should_notify_perm_block(chat_id: int, key: str = "__group__") -> bool:
+    """
+    Pastikan peringatan izin grup / fitur nonaktif hanya dikirim 1x per grup (persisten).
+    Returns True hanya pada percobaan pertama, lalu False seterusnya sampai owner mengubah /perm.
+    """
+    perms = load_group_perms()
+    cid_str = str(chat_id)
+    entry = perms.setdefault(cid_str, {"enabled": False, "features": {}})
+    notified = entry.get("notified")
+    if not isinstance(notified, list):
+        notified = []
+    if key in notified:
+        return False
+    notified.append(key)
+    entry["notified"] = notified
+    save_group_perms(perms)
+    return True
+
+
+def reset_perm_notifications(perms: dict, cid_str: str):
+    """Reset status notifikasi izin grup setiap kali owner memperbarui /perm untuk grup tersebut."""
+    if cid_str in perms and isinstance(perms[cid_str], dict):
+        perms[cid_str].pop("notified", None)
+
 def check_group_permission(chat_id: int, feature: str = "all") -> Tuple[bool, str]:
     """
     Cek perizinan bot di grup.
