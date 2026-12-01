@@ -764,7 +764,7 @@ def register_stickers(app):
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     + "\n".join(sent_summary[:8])
                     + f"\n\n📊 <b>Total:</b> <b>{ok_total}/{req_total}</b> stiker  ·  💾 <code>{humanize_bytes(total_zip_bytes)}</code>  ·  ⏱ <code>{elapsed:.1f}s</code>"
-                    + (f"\n📱 <b>Tujuan:</b> Chat Sendiri (<code>{html.escape(dest_jid.split('@')[0])}</code>)" if dest_jid else "")
+                    + "\n📱 <b>Tujuan:</b> Chat Sendiri WA (Owner)"
                     + "\n\n📲 <b>Cara Simpan di WA HP:</b>\n"
                     "Buka <b>Chat Sendiri (Anda / Message Yourself)</b> → ketuk kartu Sticker Pack → tap <b>Tambah / Simpan</b>!\n"
                     "✨ <i>Tanpa APK ketiga & otomatis nge-sync ke WA Web/Desktop.</i>"
