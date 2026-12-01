@@ -166,9 +166,10 @@ def get_terminal_banner_text(cols=80):
         (56, 189, 248),  # cyan
         (168, 85, 247),  # purple
     ]
-    owner_label = f"whyuxxx (Owner · {OWNER_ID})" if OWNER_ID else "whyuxxx (Owner)"
+    owner_name = os.getenv("OWNER_NAME", "Owner").strip() or "Owner"
+    owner_label = f"{owner_name} (Owner · {OWNER_ID})" if OWNER_ID else f"{owner_name} (Owner)"
     model_label = f"{MODEL_NAME} (Telethon)"
-    workdir_label = "~/bokep"
+    workdir_label = os.path.basename(os.getcwd()) or "bot"
 
     info_lines = [
         "\033[1;38;2;56;189;248mRadp Bot CLI v2.7.0\033[0m",

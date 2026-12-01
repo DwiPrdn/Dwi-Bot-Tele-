@@ -22,7 +22,7 @@ def _find_js_runtime() -> Optional[str]:
     """
     Auto-detect JS runtime (deno / node / bun) for yt-dlp EJS challenge solving,
     including user-home locations when running as root under systemd.
-    Returns yt-dlp --js-runtimes value like 'deno:/home/whyuxxx/.deno/bin/deno'.
+    Returns yt-dlp --js-runtimes value like 'deno:/home/user/.deno/bin/deno'.
     """
     pair = find_js_runtime_pair()
     return f"{pair[0]}:{pair[1]}" if pair else None
