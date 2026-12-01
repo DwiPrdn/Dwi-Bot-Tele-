@@ -644,6 +644,46 @@ async def convert_tgs_to_wa_webp(
     return False, False
 
 
+def make_native_wa_cover_and_thumb(
+    first_webp_path: str,
+    cover_webp_path: str,
+    thumb_jpg_path: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Generate assets for Native WhatsApp `stickerPackMessage`:
+      1. cover.webp: 96x96 transparent RGBA WebP tray icon
+      2. thumb.jpg: exact 252x252 JPEG pack preview thumbnail
+    """
+    try:
+        with Image.open(first_webp_path) as im:
+            im.seek(0)
+            rgba = im.convert("RGBA")
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+
+            cov = rgba.copy()
+            cov.thumbnail((WA_TRAY_SIZE, WA_TRAY_SIZE), resample)
+            cov_canvas = Image.new("RGBA", (WA_TRAY_SIZE, WA_TRAY_SIZE), (0, 0, 0, 0))
+            cov_canvas.paste(
+                cov,
+                ((WA_TRAY_SIZE - cov.width) // 2, (WA_TRAY_SIZE - cov.height) // 2),
+                cov,
+            )
+            cov_canvas.save(cover_webp_path, format="WEBP", quality=92, method=6)
+
+            bg = Image.new("RGB", (252, 252), (24, 26, 32))
+            prev = rgba.copy()
+            prev.thumbnail((228, 228), resample)
+            bg.paste(prev, ((252 - prev.width) // 2, (252 - prev.height) // 2), prev)
+            bg.save(thumb_jpg_path, format="JPEG", quality=88, progressive=False)
+
+        c_ok = cover_webp_path if (os.path.exists(cover_webp_path) and os.path.getsize(cover_webp_path) > 100) else None
+        t_ok = thumb_jpg_path if (os.path.exists(thumb_jpg_path) and os.path.getsize(thumb_jpg_path) > 100) else None
+        return c_ok, t_ok
+    except Exception as e:
+        logger.warning(f"[Tele2WA] Native cover/thumb generation error: {e}")
+        return None, None
+
+
 def make_tray_icon_and_tg_thumb(first_webp_path: str, tray_png_path: str, tg_thumb_jpg_path: str) -> Tuple[bool, Optional[str]]:
     """
     Generate:
@@ -859,8 +899,8 @@ async def convert_sticker_pack_to_wa(
 
     await _emit(force=True)
 
-    # Results list: (orig_pos, out_webp_path, is_animated)
-    converted: List[Tuple[int, str, bool]] = []
+    # Results list: (orig_pos, out_webp_path, is_animated, emojis)
+    converted: List[Tuple[int, str, bool, List[str]]] = []
 
     async def _process_one(pos: int, item: Dict[str, Any]):
         nonlocal done_cnt, ok_cnt, fail_cnt
@@ -930,7 +970,7 @@ async def convert_sticker_pack_to_wa(
                         actual_anim = (b"ANIM" in wf.read(128))
                 except Exception:
                     actual_anim = is_anim
-                converted.append((pos, out_webp, actual_anim))
+                converted.append((pos, out_webp, actual_anim, emojis))
                 ok_cnt += 1
             else:
                 fail_cnt += 1
@@ -983,7 +1023,7 @@ async def convert_sticker_pack_to_wa(
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
                 if tray_ok:
                     zf.write(tray_png, arcname="tray.png")
-                for idx, (_, wp, _) in enumerate(converted, start=1):
+                for idx, (_, wp, _, _) in enumerate(converted, start=1):
                     zf.write(wp, arcname=f"{idx:02d}.webp")
 
         await asyncio.to_thread(_pack_raw_zip)
@@ -993,15 +1033,63 @@ async def convert_sticker_pack_to_wa(
             "title": pack_title,
             "count": len(converted),
             "kind_label": "ZIP WebP 512×512",
-            "is_animated": any(a for _, _, a in converted),
+            "is_animated": any(a for _, _, a, _ in converted),
             "part_index": 1,
             "part_total": 1,
         })
+    elif export_format == "wa_native":
+        # Native WhatsApp StickerPackMessage batches (separate static vs animated, <=30/pack)
+        static_items = [(wp, em) for _, wp, is_a, em in converted if not is_a]
+        anim_items = [(wp, em) for _, wp, is_a, em in converted if is_a]
+        is_mixed = bool(static_items and anim_items)
+
+        groups = []
+        if static_items:
+            groups.append(("Statis", False, static_items))
+        if anim_items:
+            groups.append(("Animasi", True, anim_items))
+
+        all_batches = []
+        for g_label, g_anim, flist in groups:
+            chunks = [flist[i:i + WA_MAX_PER_PACK] for i in range(0, len(flist), WA_MAX_PER_PACK)]
+            for c_idx, chunk in enumerate(chunks, start=1):
+                all_batches.append((g_label, g_anim, chunk, c_idx, len(chunks)))
+
+        total_out = len(all_batches)
+        for out_i, (g_label, g_anim, chunk, c_idx, c_tot) in enumerate(all_batches, start=1):
+            suffix_parts = []
+            if is_mixed:
+                suffix_parts.append(f"({g_label})")
+            if c_tot > 1:
+                suffix_parts.append(f"Part {c_idx}/{c_tot}")
+            suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
+            pack_display_title = f"{pack_title}{suffix}"[:128]
+
+            cov_webp = os.path.join(work_dir, f"native_cover_{out_i}.webp")
+            th_jpg = os.path.join(work_dir, f"native_thumb_{out_i}.jpg")
+            cov_p, th_p = await asyncio.to_thread(
+                make_native_wa_cover_and_thumb, chunk[0][0], cov_webp, th_jpg
+            )
+            outputs.append({
+                "title": pack_display_title,
+                "author": clean_author,
+                "cover_path": cov_p or chunk[0][0],
+                "thumb_path": th_p or "",
+                "stickers": [
+                    {"filePath": wp, "emojis": em or ["✨"], "isAnimated": g_anim}
+                    for wp, em in chunk
+                ],
+                "count": len(chunk),
+                "kind_label": "Animasi WA" if g_anim else "Statis WA",
+                "is_animated": g_anim,
+                "part_index": out_i,
+                "part_total": total_out,
+            })
     else:
         # Strict WhatsApp .wastickers packaging:
         # Separate static vs animated (WA rejects mixed packs!) and split into <= 30 per pack!
-        static_list = [wp for _, wp, is_a in converted if not is_a]
-        anim_list = [wp for _, wp, is_a in converted if is_a]
+        static_list = [wp for _, wp, is_a, _ in converted if not is_a]
+        anim_list = [wp for _, wp, is_a, _ in converted if is_a]
         is_mixed = bool(static_list and anim_list)
 
         groups = []

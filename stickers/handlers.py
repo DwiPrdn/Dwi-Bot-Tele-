@@ -6,6 +6,7 @@ import html
 import time
 import shutil
 import asyncio
+import aiohttp
 from datetime import datetime, timezone, timedelta
 from typing import List
 from telethon import events, Button
@@ -17,6 +18,7 @@ from core.config import (
     DBBOT,
     sticker_snatcher,
     cmd_pat,
+    is_owner_user,
     logger,
 )
 from core.db import get_user_res
@@ -652,7 +654,11 @@ def register_stickers(app):
         os.makedirs(work_dir, exist_ok=True)
 
         stop_btn = [[Button.inline("🛑 Stop & Kemas Sekarang", data=f"t2wa_stop:{sid}".encode())]]
-        mode_lbl = "ZIP WebP 512×512" if export_format == "zip" else ("Statis .wastickers" if force_static else ".wastickers")
+        mode_lbl = (
+            "Native WA Pack (via Ubot)"
+            if export_format == "wa_native"
+            else ("ZIP WebP 512×512" if export_format == "zip" else ("Statis .wastickers" if force_static else ".wastickers"))
+        )
         ui_lock = asyncio.Lock()
         last_ui = [0.0]
 
@@ -707,6 +713,64 @@ def register_stickers(app):
             ok_total = data["ok_count"]
             fail_total = data["fail_count"]
             req_total = data["total_requested"]
+
+            if export_format == "wa_native":
+                wa_host = os.getenv("WA_BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
+                wa_port = os.getenv("WA_BRIDGE_PORT", "18766").strip() or "18766"
+                wa_secret = os.getenv("WA_BRIDGE_SECRET", "").strip()
+                if not wa_secret:
+                    await msg.edit("❌ <b>WA Bridge belum dikonfigurasi (`WA_BRIDGE_SECRET` kosong).</b>", buttons=None, parse_mode='html')
+                    return
+
+                await msg.edit(
+                    f"📲 <b>Mengirim {len(outputs)} Native Sticker Pack ke WhatsApp...</b>\n"
+                    f"📦 <b>{html.escape(pack_data['title'])}</b> ({ok_total} stiker)",
+                    buttons=None,
+                    parse_mode='html',
+                )
+                sent_summary = []
+                total_zip_bytes = 0
+                dest_jid = ""
+                timeout = aiohttp.ClientTimeout(total=120)
+                async with aiohttp.ClientSession(timeout=timeout) as http_sess:
+                    for idx_o, out in enumerate(outputs):
+                        payload = {
+                            "name": out["title"],
+                            "publisher": out.get("author") or author,
+                            "description": f"Converted from Telegram ({pack_data['short_name']}) via @{BOT_USERNAME}",
+                            "coverPath": out.get("cover_path", ""),
+                            "thumbPath": out.get("thumb_path", ""),
+                            "stickers": out.get("stickers", []),
+                        }
+                        async with http_sess.post(
+                            f"http://{wa_host}:{wa_port}/send-sticker-pack",
+                            json=payload,
+                            headers={"X-Bridge-Secret": wa_secret},
+                        ) as resp:
+                            rj = await resp.json(content_type=None)
+                            if resp.status != 200 or not rj.get("ok"):
+                                raise RuntimeError(rj.get("error") or f"WA Bridge HTTP {resp.status}")
+                            dest_jid = rj.get("destJid", dest_jid)
+                            zbytes = int(rj.get("zipBytes", 0))
+                            total_zip_bytes += zbytes
+                            sent_summary.append(
+                                f"• <b>{html.escape(out['title'])}</b> — {out['count']} stiker ({out['kind_label']}, <code>{humanize_bytes(zbytes)}</code>)"
+                            )
+                        if idx_o + 1 < len(outputs):
+                            await asyncio.sleep(1.2)
+
+                done_txt = (
+                    f"✅ <b>Native Sticker Pack Terkirim ke WhatsApp!</b>\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    + "\n".join(sent_summary[:8])
+                    + f"\n\n📊 <b>Total:</b> <b>{ok_total}/{req_total}</b> stiker  ·  💾 <code>{humanize_bytes(total_zip_bytes)}</code>  ·  ⏱ <code>{elapsed:.1f}s</code>"
+                    + (f"\n📱 <b>Tujuan:</b> Chat Sendiri (<code>{html.escape(dest_jid.split('@')[0])}</code>)" if dest_jid else "")
+                    + "\n\n📲 <b>Cara Simpan di WA HP:</b>\n"
+                    "Buka <b>Chat Sendiri (Anda / Message Yourself)</b> → ketuk kartu Sticker Pack → tap <b>Tambah / Simpan</b>!\n"
+                    "✨ <i>Tanpa APK ketiga & otomatis nge-sync ke WA Web/Desktop.</i>"
+                )
+                await msg.edit(done_txt, buttons=None, parse_mode='html')
+                return
 
             for out in outputs:
                 fpath = out["file_path"]
@@ -870,20 +934,28 @@ def register_stickers(app):
         }
         TELE2WA_SESSIONS[sid] = sess
 
+        owner_wa_ready = is_owner_user(uid) and bool(os.getenv("WA_BRIDGE_SECRET", "").strip())
+
         preview_txt = (
             f"💚 <b>Telegram → WhatsApp Sticker Converter</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"📦 <b>Pack:</b> <a href=\"https://t.me/addstickers/{pdata['short_name']}\">{html.escape(pdata['title'])}</a>\n"
             f"📊 <b>Total:</b> <b>{total}</b> stiker  ({', '.join(breakdown)})\n"
             f"👤 <b>Author WA:</b> <code>{html.escape(author)}</code>\n"
-            f"🗂️ <b>Output:</b> ~<b>{est_parts}</b> file <code>.wastickers</code> (maks 30/pack)"
+            f"🗂️ <b>Output:</b> ~<b>{est_parts}</b> pack (maks 30/pack)"
             + ("\n⚠️ <i>Pack campuran (Statis + Animasi) akan dipisah otomatis agar diterima WhatsApp.</i>" if (n_stat and n_anim) else "")
-            + "\n\n<i>💡 Pilih tombol di bawah, atau reply pesan ini dengan rentang nomor (misal:</i> <code>1-30</code> · <code>1, 5, 10-20</code><i>)</i>"
+            + ("\n📲 <i>Owner Mode: tekan <b>Kirim Native Pack ke WA</b> untuk kirim langsung ke Chat Sendiri WA (tinggal 1× tap Tambah, tanpa APK ketiga!).</i>" if owner_wa_ready else "")
+            + "\n\n<i>💡 Pilih tombol di bawah, atau reply pesan ini dengan rentang nomor (misal:</i> <code>1-30</code> · <code>1, 5, 10-20</code>"
+            + (" · <code>1-15 wa</code>" if owner_wa_ready else "")
+            + "<i>)</i>"
         )
 
-        buttons = [
-            [Button.inline(f"📦 Convert Semua ({total} stiker · .wastickers)", data=f"t2wa_all:{sid}".encode())],
-        ]
+        buttons = []
+        if owner_wa_ready:
+            buttons.append([Button.inline(f"📲 Kirim Native Pack ke WA ({total} stiker)", data=f"t2wa_wanat:{sid}".encode())])
+            if total > WA_MAX_PER_PACK:
+                buttons.append([Button.inline(f"📲 1-{WA_MAX_PER_PACK} Langsung ke WA (Native)", data=f"t2wa_wanat30:{sid}".encode())])
+        buttons.append([Button.inline(f"📦 Convert Semua ({total} stiker · .wastickers)", data=f"t2wa_all:{sid}".encode())])
         row2 = []
         if total > WA_MAX_PER_PACK:
             row2.append(Button.inline(f"⚡ 1-{WA_MAX_PER_PACK} Saja (.wastickers)", data=f"t2wa_30:{sid}".encode()))
@@ -898,9 +970,9 @@ def register_stickers(app):
 
         await status_msg.edit(preview_txt, buttons=buttons, parse_mode='html', link_preview=False)
 
-    @app.on(events.CallbackQuery(pattern=rb"^t2wa_(all|30|static|zip|cancel|stop):(.+)$"))
+    @app.on(events.CallbackQuery(pattern=rb"^t2wa_(wanat30|wanat|all|30|static|zip|cancel|stop):(.+)$"))
     async def cb_tele2wa(event):
-        m = re.match(r"^t2wa_(all|30|static|zip|cancel|stop):(.+)$", event.data.decode("utf-8"))
+        m = re.match(r"^t2wa_(wanat30|wanat|all|30|static|zip|cancel|stop):(.+)$", event.data.decode("utf-8"))
         if not m:
             return
         action, sid = m.group(1), m.group(2)
@@ -909,6 +981,9 @@ def register_stickers(app):
             return await event.answer("⚠️ Sesi konversi sudah kedaluwarsa. Jalankan /stwa lagi.", alert=True)
         if event.sender_id != sess["uid"]:
             return await event.answer("⚠️ Hanya pengguna yang menjalankan /stwa yang bisa memilih.", alert=True)
+
+        if action in ("wanat", "wanat30") and not is_owner_user(event.sender_id):
+            return await event.answer("🚫 Fitur kirim langsung ke WA khusus Owner!", alert=True)
 
         if action == "stop":
             sess["cancelled"] = True
@@ -924,7 +999,13 @@ def register_stickers(app):
 
         total = sess["pack_data"]["total"]
         msg = await event.get_message()
-        if action == "all":
+        if action == "wanat":
+            await event.answer("📲 Mengonversi & mengirim Native Pack ke WA kamu...")
+            asyncio.create_task(_run_tele2wa_job(msg, sid, sess, list(range(total)), export_format="wa_native", force_static=False))
+        elif action == "wanat30":
+            await event.answer(f"📲 Mengonversi 1-{min(WA_MAX_PER_PACK, total)} ke Native Pack WA...")
+            asyncio.create_task(_run_tele2wa_job(msg, sid, sess, list(range(min(WA_MAX_PER_PACK, total))), export_format="wa_native", force_static=False))
+        elif action == "all":
             await event.answer("🚀 Memulai konversi semua stiker...")
             asyncio.create_task(_run_tele2wa_job(msg, sid, sess, list(range(total)), export_format="wastickers", force_static=False))
         elif action == "30":
@@ -939,7 +1020,7 @@ def register_stickers(app):
 
     @app.on(events.NewMessage())
     async def tele2wa_range_reply_handler(event):
-        """Allow replying directly to the /stwa preview message with sticker numbers like '1-30' or '1, 4, 8-12'."""
+        """Allow replying directly to the /stwa preview message with sticker numbers like '1-30' or '1, 4, 8-12' (append 'wa' for Native WA Pack)."""
         if not TELE2WA_SESSIONS or not event.is_reply or not event.raw_text:
             return
         reply_id = event.reply_to_msg_id
@@ -959,7 +1040,17 @@ def register_stickers(app):
         if not matched_sess:
             return
 
-        indices = _parse_sticker_range(event.raw_text, matched_sess["pack_data"]["total"])
+        raw_sel = event.raw_text.strip()
+        want_wa_native = False
+        if (
+            is_owner_user(event.sender_id)
+            and bool(os.getenv("WA_BRIDGE_SECRET", "").strip())
+            and re.search(r"(?:^|\s)wa$", raw_sel, re.I)
+        ):
+            want_wa_native = True
+            raw_sel = re.sub(r"(?:^|\s)wa$", "", raw_sel, flags=re.I).strip() or "all"
+
+        indices = _parse_sticker_range(raw_sel, matched_sess["pack_data"]["total"])
         if not indices:
             return
 
@@ -970,5 +1061,14 @@ def register_stickers(app):
         if not menu_msg:
             return
 
-        asyncio.create_task(_run_tele2wa_job(menu_msg, matched_sid, matched_sess, indices, export_format="wastickers", force_static=False))
+        asyncio.create_task(
+            _run_tele2wa_job(
+                menu_msg,
+                matched_sid,
+                matched_sess,
+                indices,
+                export_format="wa_native" if want_wa_native else "wastickers",
+                force_static=False,
+            )
+        )
         raise events.StopPropagation
