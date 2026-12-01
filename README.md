@@ -45,7 +45,7 @@ An advanced, asynchronous multifunction Telegram bot powered by **Telethon (MTPr
 - **Modern Python (3.12+)**: Utilizes modern Python features including PEP 701 inline f-string syntax, full type handling, and `audioop-lts` compatibility on Python 3.13 / 3.14+.
 - **Native Direct Scrapers & Persistent Aria2 Daemon**: Cookieless direct HTTP/SSR extractions (including a native TikTok SSR scraper with rate-limit-safe TikWM fallback for geo-restricted posts and parallel 16-connection `aria2c` YouTube downloads up to 4K 2160p) paired with a persistent 16-concurrency `aria2c` JSON-RPC daemon and adaptive fallback.
 - **Context-Aware Gemini 3.5 AI Helper**: Rich Telegram HTML rendering (headings, code blocks, tables, blockquotes, spoilers) backed by per-chat isolated SQLite WAL memory so the AI can search & assist live group conversations.
-- **2x Supersampled Sticker Engine**: High-fidelity quotation rendering with anti-aliasing, rounded avatar cropping, and dynamic Telegram palette colors downsampled via Lanczos filtering.
+- **2x Supersampled Sticker Engine & Telegram-to-WhatsApp Converter (`/stwa`)**: High-fidelity quotation rendering with Lanczos resampling, plus a full Telegram Sticker Pack → WhatsApp converter supporting static `.webp`, video `.webm` (VP9+Alpha), and vector `.tgs` (`librlottie`) with a sharpness-first WebP binary-search optimizer (`compression_level=6`) and optional owner-only localhost Native `stickerPackMessage` bridge to [WA-Ubot](https://github.com/DwiPrdn/WA-Ubot).
 - **Enterprise-Grade Terminal REPL**: Manage chats, monitor real-time message streams, reply, upload server files, and execute maintenance commands directly from your server shell.
 
 ---
