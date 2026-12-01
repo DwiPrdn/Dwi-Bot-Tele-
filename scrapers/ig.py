@@ -8,13 +8,14 @@ import time
 import shutil
 import base64
 import html as html_lib
+import xml.etree.ElementTree as ET
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass, asdict
 from urllib.parse import urlparse
 import aiohttp
 from bs4 import BeautifulSoup
 from PIL import Image
-from .aria2_dl import aria2_download
+from .aria2_dl import aria2_download, _get_aiohttp_session
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,6 +72,7 @@ class MediaItem:
     url: str
     width: int = 0
     height: int = 0
+    audio_url: Optional[str] = None  # optional separate DASH audio stream (merged via ffmpeg -c copy)
 
 
 @dataclass
@@ -260,34 +262,123 @@ class InstagramScraper:
     async def _fetch_html(self, url: str, use_cookies: bool = False) -> Tuple[str, str]:
         """
         Mengambil konten HTML dari URL Instagram via aiohttp.
-        Secara default dilakukan tanpa cookies (cookieless).
+        Secara default dilakukan tanpa cookies (cookieless, memakai shared keep-alive session).
         """
         cookies_to_use = self.cookies if (use_cookies and self.cookies) else None
         headers = self._get_default_headers()
 
         timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(cookies=cookies_to_use, timeout=timeout) as session:
-            try:
-                async with session.get(url, headers=headers, allow_redirects=True) as response:
+        try:
+            if cookies_to_use:
+                async with aiohttp.ClientSession(cookies=cookies_to_use, timeout=timeout) as session:
+                    async with session.get(url, headers=headers, allow_redirects=True, max_redirects=5) as response:
+                        final_url = str(response.url)
+                        if response.status == 404:
+                            raise PostNotFoundException("Postingan Instagram tidak ditemukan atau akun bersifat privat.")
+                        if (
+                            "__coig_challenge_redirected" in final_url
+                            or "/accounts/login" in final_url
+                            or "scraping_warning" in final_url
+                            or "auth_platform" in final_url
+                            or final_url.rstrip("/") == "https://www.instagram.com"
+                        ):
+                            raise InstagramScraperException("Sesi cookies Instagram kedaluwarsa / dialihkan ke login checkpoint.")
+                        html = await response.text()
+                        return html, final_url
+            else:
+                session = _get_aiohttp_session()
+                async with session.get(url, headers=headers, timeout=timeout, allow_redirects=True, max_redirects=5) as response:
                     final_url = str(response.url)
                     if response.status == 404:
                         raise PostNotFoundException("Postingan Instagram tidak ditemukan atau akun bersifat privat.")
-
                     html = await response.text()
-
-                    if use_cookies and (
-                        "__coig_challenge_redirected" in final_url
-                        or "login" in final_url
-                        or "scraping_warning" in final_url
-                        or "auth_platform" in final_url
-                    ):
-                        raise InstagramScraperException("Sesi cookies dialihkan ke login checkpoint / scraping warning.")
-
                     return html, final_url
-            except (PostNotFoundException, InstagramScraperException):
-                raise
-            except Exception as e:
-                raise InstagramScraperException(f"Network error saat mengambil HTML: {str(e)}")
+        except (PostNotFoundException, InstagramScraperException):
+            raise
+        except aiohttp.TooManyRedirects:
+            if use_cookies:
+                raise InstagramScraperException("Sesi cookies Instagram kedaluwarsa (redirect loop ke login).")
+            raise InstagramScraperException("Terlalu banyak redirect saat mengambil halaman Instagram.")
+        except Exception as e:
+            raise InstagramScraperException(f"Network error saat mengambil HTML: {str(e)}")
+
+    @staticmethod
+    def _parse_dash_manifest(dash_xml: str) -> Tuple[Optional[str], Optional[str], int, int]:
+        """
+        Parse Instagram MPEG-DASH XML (`video_dash_manifest`) using stdlib ElementTree.
+        Returns (best_video_url, best_audio_url, width, height).
+        """
+        if not dash_xml or "<MPD" not in dash_xml:
+            return None, None, 0, 0
+        try:
+            root = ET.fromstring(dash_xml)
+        except Exception:
+            try:
+                root = ET.fromstring(html_lib.unescape(dash_xml))
+            except Exception:
+                return None, None, 0, 0
+
+        best_vid = None  # (area, bw, url, w, h)
+        best_aud = None  # (bw, url)
+
+        for aset in root.iter():
+            if not aset.tag.endswith("AdaptationSet"):
+                continue
+            ctype = (aset.attrib.get("contentType") or aset.attrib.get("mimeType") or "").lower()
+            for rep in aset:
+                if not rep.tag.endswith("Representation"):
+                    continue
+                rmime = (rep.attrib.get("mimeType") or ctype).lower()
+                bw = int(rep.attrib.get("bandwidth") or 0)
+                w = int(rep.attrib.get("width") or 0)
+                h = int(rep.attrib.get("height") or 0)
+                base_url = None
+                for child in rep:
+                    if child.tag.endswith("BaseURL") and child.text and child.text.strip():
+                        base_url = html_lib.unescape(child.text.strip())
+                        break
+                if not base_url:
+                    continue
+                if "video" in rmime or w > 0:
+                    score = (w * h, bw)
+                    if best_vid is None or score > (best_vid[0], best_vid[1]):
+                        best_vid = (w * h, bw, base_url, w, h)
+                elif "audio" in rmime:
+                    if best_aud is None or bw > best_aud[0]:
+                        best_aud = (bw, base_url)
+
+        if best_vid:
+            return best_vid[2], (best_aud[1] if best_aud else None), best_vid[3], best_vid[4]
+        return None, None, 0, 0
+
+    @staticmethod
+    def _extract_gating_and_video_hint(html_content: str, shortcode: str) -> Tuple[Optional[str], bool]:
+        """
+        Scan Instagram SSR HTML for `xig_polaris_media` gating_ruling (region block / legal / age gate)
+        and detect whether Instagram classifies this post as a video (`XIGPolarisVideoMedia` / `is_video`).
+        Returns (gating_reason_or_none, is_video_post).
+        """
+        if not html_content:
+            return None, False
+        is_video = False
+        gating_reason: Optional[str] = None
+
+        if '"XIGPolarisVideoMedia"' in html_content or '"__typename":"GraphVideo"' in html_content:
+            is_video = True
+
+        # Check structured gating_ruling object inside xig_polaris_media JSON
+        if '"gating_ruling"' in html_content:
+            for m in re.finditer(r'"gating_ruling"\s*:\s*(\{[^}]+\})', html_content):
+                try:
+                    gr = json.loads(m.group(1))
+                    if isinstance(gr, dict) and (gr.get("title") or gr.get("description")):
+                        title = (gr.get("title") or "").strip()
+                        desc = (gr.get("description") or "").strip()
+                        gating_reason = f"{title}: {desc}" if (title and desc) else (title or desc)
+                        break
+                except Exception:
+                    pass
+        return gating_reason, is_video
 
     def _find_target_post(self, data: Any, shortcode: str, media_id_str: str = "") -> Optional[Dict[str, Any]]:
         """Mencari objek postingan Instagram target secara rekursif dari struktur JSON/Relay."""
@@ -300,9 +391,21 @@ class InstagramScraper:
             pk = str(data.get("pk") or data.get("id") or "")
             is_match = (c == shortcode) or (media_id_str and pk == media_id_str)
 
+            if "xig_polaris_media" in data and isinstance(data["xig_polaris_media"], dict):
+                xm = data["xig_polaris_media"]
+                ing = xm.get("if_not_gated_logged_out")
+                if isinstance(ing, dict):
+                    res = self._find_target_post(ing, shortcode, media_id_str)
+                    if res:
+                        return res
+                    # Even if code/pk only sits on outer xig_polaris_media, unwrap inner media dict directly
+                    if any(k in ing for k in ("video_versions", "video_dash_manifest", "carousel_media", "image_versions2")):
+                        return ing
+
             has_media = (
                 "image_versions2" in data
                 or "video_versions" in data
+                or "video_dash_manifest" in data
                 or "carousel_media" in data
                 or "edge_sidecar_to_children" in data
                 or "display_url" in data
@@ -356,9 +459,19 @@ class InstagramScraper:
         return None
 
     def _parse_media_object(self, media_dict: Dict[str, Any]) -> Optional[MediaItem]:
-        """Mengekstrak resolusi video MP4 tertinggi atau gambar resolusi tertinggi dari sub-objek media."""
+        """Mengekstrak resolusi video MP4 tertinggi (atau DASH video+audio) atau gambar resolusi tertinggi."""
         try:
-            # 1. Cek versi video
+            # Deteksi apakah objek media ini adalah video/reel (agar TIDAK PERNAH turun jadi thumbnail JPG!)
+            typename = str(media_dict.get("__typename") or "")
+            prod_type = str(media_dict.get("product_type") or "").lower()
+            is_video_obj = (
+                media_dict.get("media_type") == 2
+                or bool(media_dict.get("is_video"))
+                or ("Video" in typename)
+                or prod_type in ("clips", "igtv", "feed_video")
+            )
+
+            # 1. Cek versi video progresif (video_versions / video_url)
             video_versions = media_dict.get("video_versions") or []
             if video_versions and isinstance(video_versions, list):
                 best_video = max(
@@ -382,7 +495,25 @@ class InstagramScraper:
                     height=media_dict.get("dimensions", {}).get("height", 0) or 0
                 )
 
-            # 2. Cek versi gambar
+            # 1b. Cek video_dash_manifest (MPEG-DASH XML jika video_versions kosong)
+            dash_xml = media_dict.get("video_dash_manifest")
+            if isinstance(dash_xml, str) and dash_xml:
+                v_dash, a_dash, dw, dh = self._parse_dash_manifest(dash_xml)
+                if v_dash:
+                    return MediaItem(
+                        type="VIDEO",
+                        url=v_dash,
+                        width=dw,
+                        height=dh,
+                        audio_url=a_dash,
+                    )
+
+            # JANGAN pernah mengembalikan cover thumbnail (image_versions2/display_url) untuk objek VIDEO!
+            if is_video_obj:
+                logger.warning("[InstagramScraper] Objek bertipe VIDEO tidak memiliki stream video (skip thumbnail fallback).")
+                return None
+
+            # 2. Cek versi gambar (hanya untuk objek FOTO)
             image_candidates = (media_dict.get("image_versions2") or {}).get("candidates") or []
             if image_candidates and isinstance(image_candidates, list):
                 best_image = max(
@@ -515,8 +646,8 @@ class InstagramScraper:
             media_items=deduped_items
         )
 
-    def _parse_opengraph(self, soup: BeautifulSoup, shortcode: str) -> Optional[InstagramPostData]:
-        """Fallback ekstraksi metadata via OpenGraph meta tags."""
+    def _parse_opengraph(self, soup: BeautifulSoup, shortcode: str, allow_image: bool = True) -> Optional[InstagramPostData]:
+        """Fallback ekstraksi metadata via OpenGraph meta tags (dilarang mengambil og:image untuk Reel/Video)."""
         og_title = soup.find("meta", property="og:title")
         og_desc = soup.find("meta", property="og:description")
         og_image = soup.find("meta", property="og:image")
@@ -545,7 +676,7 @@ class InstagramScraper:
         if video_url:
             media_items.append(MediaItem(type="VIDEO", url=video_url, width=0, height=0))
             media_type = "SINGLE_VIDEO"
-        elif image_url and not any(ic in image_url for ic in ["static.cdninstagram.com", "instagram.com/static"]):
+        elif allow_image and image_url and not any(ic in image_url for ic in ["static.cdninstagram.com", "instagram.com/static"]):
             media_items.append(MediaItem(type="IMAGE", url=image_url, width=0, height=0))
             media_type = "SINGLE_IMAGE"
 
@@ -673,7 +804,10 @@ class InstagramScraper:
         try:
             timeout = aiohttp.ClientTimeout(total=15)
             async with aiohttp.ClientSession(cookies=self.cookies, timeout=timeout) as session:
-                async with session.get(url, headers=headers) as resp:
+                async with session.get(url, headers=headers, allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location", "")
+                        return None, f"Instagram API redirect HTTP {resp.status} -> {loc} (cookies session kedaluwarsa)"
                     resp_text = await resp.text()
                     if resp.status == 200:
                         try:
@@ -719,7 +853,10 @@ class InstagramScraper:
         try:
             timeout = aiohttp.ClientTimeout(total=15)
             async with aiohttp.ClientSession(cookies=self.cookies, timeout=timeout) as session:
-                async with session.get(url, headers=headers) as resp:
+                async with session.get(url, headers=headers, allow_redirects=False) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location", "")
+                        return None, f"Instagram reels_media redirect HTTP {resp.status} -> {loc} (cookies session kedaluwarsa)"
                     resp_text = await resp.text()
                     if resp.status == 200:
                         try:
@@ -770,21 +907,53 @@ class InstagramScraper:
         return None
 
 
-    async def _download_single_file(self, url: str, dest_path: str) -> bool:
-        """Mengunduh file media tunggal via aria2c tanpa cookie akun ke CDN."""
+    async def _download_single_file(self, url: str, dest_path: str, audio_url: Optional[str] = None) -> bool:
+        """Mengunduh file media tunggal via aria2c (mendukung DASH video+audio merge via ffmpeg -c copy)."""
         async with self.semaphore:
             headers = {"User-Agent": random.choice(USER_AGENTS)}
+            if audio_url and dest_path.lower().endswith(".mp4"):
+                v_tmp = f"{dest_path}.v.mp4"
+                a_tmp = f"{dest_path}.a.m4a"
+                ok_v, ok_a = await asyncio.gather(
+                    aria2_download(url, v_tmp, headers=headers),
+                    aria2_download(audio_url, a_tmp, headers=headers),
+                )
+                if ok_v and ok_a and os.path.exists(v_tmp) and os.path.exists(a_tmp):
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            "ffmpeg", "-y", "-loglevel", "error",
+                            "-i", v_tmp, "-i", a_tmp,
+                            "-c", "copy", "-movflags", "+faststart", dest_path,
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.DEVNULL,
+                        )
+                        await proc.communicate()
+                        for tmp in (v_tmp, a_tmp):
+                            try: os.remove(tmp)
+                            except OSError: pass
+                        if proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024:
+                            logger.info(f"[InstagramScraper] Berhasil unduh & remux DASH: {dest_path}")
+                            return True
+                    except Exception as mux_err:
+                        logger.warning(f"[InstagramScraper] DASH remux gagal: {mux_err}")
+                for tmp in (v_tmp, a_tmp):
+                    if os.path.exists(tmp):
+                        try: os.remove(tmp)
+                        except OSError: pass
+
             success = await aria2_download(url, dest_path, headers=headers)
             if success:
                 logger.info(f"[InstagramScraper] Berhasil unduh: {dest_path}")
 
                 if dest_path.lower().endswith('.jpg') and os.path.exists(dest_path):
-                    try:
-                        with open(dest_path, 'rb') as f:
+                    def _conv_webp(path: str):
+                        with open(path, 'rb') as f:
                             head = f.read(12)
                         if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
-                            im = Image.open(dest_path).convert('RGB')
-                            im.save(dest_path, 'JPEG', quality=95)
+                            with Image.open(path) as im:
+                                im.convert('RGB').save(path, 'JPEG', quality=95)
+                    try:
+                        await asyncio.to_thread(_conv_webp, dest_path)
                     except Exception as conv_err:
                         logger.warning(f"[InstagramScraper] Konversi webp->jpg gagal: {conv_err}")
             else:
@@ -806,9 +975,13 @@ class InstagramScraper:
         shortcode = self.extract_shortcode(clean_url_str)
         media_id = shortcode_to_media_id(shortcode)
         is_carousel_hint = ("img_index" in url.lower()) or ("carousel" in url.lower())
+        is_video_url = any(seg in url.lower() for seg in ("/reel/", "/reels/", "/tv/"))
 
         last_error = None
         last_debug_html = ""
+        gating_reason: Optional[str] = None
+        is_html_video = is_video_url
+        cookies_expired = False
 
         # =========================================================
         # 1. Mode Cookieless: Direct HTML
@@ -817,6 +990,11 @@ class InstagramScraper:
         try:
             html_content, final_url = await self._fetch_html(clean_url_str, use_cookies=False)
             last_debug_html = html_content
+            gr, vid_hint = self._extract_gating_and_video_hint(html_content, shortcode)
+            if gr:
+                gating_reason = gr
+            if vid_hint:
+                is_html_video = True
             resolved_shortcode = self.extract_shortcode(final_url) or shortcode
             post_data = self._extract_post_from_html(html_content, resolved_shortcode, allow_opengraph=False)
             if post_data and post_data.media_items:
@@ -837,18 +1015,25 @@ class InstagramScraper:
             embed_html, _ = await self._fetch_html(embed_url, use_cookies=False)
             if embed_html:
                 last_debug_html = embed_html
+                gr_e, vid_hint_e = self._extract_gating_and_video_hint(embed_html, shortcode)
+                if gr_e and not gating_reason:
+                    gating_reason = gr_e
+                if vid_hint_e:
+                    is_html_video = True
                 embed_post = self._extract_post_from_html(embed_html, shortcode, allow_opengraph=False)
                 if embed_post and embed_post.media_items:
-                    # Ambil like_count dari teks embed jika terdeteksi 0
-                    if embed_post.like_count == 0:
-                        m_likes = re.search(r'([\d,\.]+)\s+likes', embed_html, re.IGNORECASE)
-                        if m_likes:
-                            try:
-                                embed_post.like_count = int(m_likes.group(1).replace(',', '').replace('.', ''))
-                            except Exception:
-                                pass
-                    logger.info(f"[InstagramScraper] Berhasil scrape cookieless (Embed HTML) untuk post: {shortcode} ({len(embed_post.media_items)} items)")
-                    return embed_post
+                    # Pastikan Reel/Video tidak pernah lolos dari embed hanya sebagai gambar thumbnail
+                    if not (is_html_video and all(m.type != "VIDEO" for m in embed_post.media_items)):
+                        # Ambil like_count dari teks embed jika terdeteksi 0
+                        if embed_post.like_count == 0:
+                            m_likes = re.search(r'([\d,\.]+)\s+likes', embed_html, re.IGNORECASE)
+                            if m_likes:
+                                try:
+                                    embed_post.like_count = int(m_likes.group(1).replace(',', '').replace('.', ''))
+                                except Exception:
+                                    pass
+                        logger.info(f"[InstagramScraper] Berhasil scrape cookieless (Embed HTML) untuk post: {shortcode} ({len(embed_post.media_items)} items)")
+                        return embed_post
         except Exception as embed_err:
             logger.debug(f"[InstagramScraper] Embed HTML cookieless gagal: {embed_err}")
             if not last_error:
@@ -875,31 +1060,42 @@ class InstagramScraper:
                             logger.info(f"[InstagramScraper] Berhasil scrape via API dengan cookies fallback: {shortcode} ({len(api_post.media_items)} items)")
                             return api_post
                     if api_debug:
+                        if "kedaluwarsa" in api_debug.lower() or "accounts/login" in api_debug.lower():
+                            cookies_expired = True
                         last_debug_html = api_debug
                 except Exception as api_err:
                     logger.warning(f"[InstagramScraper] API fallback gagal: {api_err}")
                     last_error = api_err
 
-            # 3b. HTML fetch dengan cookies
-            try:
-                html_content, final_url = await self._fetch_html(clean_url_str, use_cookies=True)
-                last_debug_html = html_content
-                resolved_shortcode = self.extract_shortcode(final_url) or shortcode
-                cookie_post = self._extract_post_from_html(html_content, resolved_shortcode, allow_opengraph=False)
-                if cookie_post and cookie_post.media_items:
-                    logger.info(f"[InstagramScraper] Berhasil scrape HTML dengan cookies fallback: {resolved_shortcode}")
-                    return cookie_post
-            except Exception as e:
-                logger.debug(f"[InstagramScraper] Fallback HTML cookies gagal: {e}")
-                last_error = e
+            # 3b. HTML fetch dengan cookies (lewati jika session sudah terbukti kedaluwarsa)
+            if not cookies_expired:
+                try:
+                    html_content, final_url = await self._fetch_html(clean_url_str, use_cookies=True)
+                    last_debug_html = html_content
+                    gr_c, vid_hint_c = self._extract_gating_and_video_hint(html_content, shortcode)
+                    if gr_c and not gating_reason:
+                        gating_reason = gr_c
+                    if vid_hint_c:
+                        is_html_video = True
+                    resolved_shortcode = self.extract_shortcode(final_url) or shortcode
+                    cookie_post = self._extract_post_from_html(html_content, resolved_shortcode, allow_opengraph=False)
+                    if cookie_post and cookie_post.media_items:
+                        logger.info(f"[InstagramScraper] Berhasil scrape HTML dengan cookies fallback: {resolved_shortcode}")
+                        return cookie_post
+                except Exception as e:
+                    if "kedaluwarsa" in str(e).lower() or "login" in str(e).lower():
+                        cookies_expired = True
+                    logger.debug(f"[InstagramScraper] Fallback HTML cookies gagal: {e}")
+                    last_error = e
 
         # =========================================================
-        # 4. Last Resort Fallback: Coba OpenGraph meta tags jika HTML sempat terambil
+        # 4. Last Resort Fallback: OpenGraph meta tags
+        #    DILARANG keras mengirim og:image (thumbnail) untuk Reel/Video atau konten gated!
         # =========================================================
-        if last_debug_html:
+        if last_debug_html and not gating_reason:
             try:
                 soup = BeautifulSoup(last_debug_html, "html.parser")
-                og_data = self._parse_opengraph(soup, shortcode)
+                og_data = self._parse_opengraph(soup, shortcode, allow_image=(not is_html_video))
                 if og_data and og_data.media_items:
                     logger.info(f"[InstagramScraper] Menggunakan OpenGraph tags sebagai last-resort fallback: {shortcode}")
                     return og_data
@@ -907,11 +1103,23 @@ class InstagramScraper:
                 logger.debug(f"[InstagramScraper] OpenGraph fallback gagal: {og_err}")
 
         # =========================================================
-        # 5. Semua metode gagal: Simpan output debug
+        # 5. Semua metode gagal: Laporkan alasan spesifik (gating / geo-block / cookies) & simpan debug
         # =========================================================
-        debug_output_text = last_debug_html or f"Gagal mengekstrak postingan Instagram: {shortcode}\nURL: {url}\nLast error: {last_error}"
+        debug_output_text = last_debug_html or f"Gagal mengekstrak postingan Instagram: {shortcode}\nURL: {url}\nGating: {gating_reason}\nLast error: {last_error}"
         debug_file = _save_debug_log(debug_output_text)
         logger.info(f"[InstagramScraper] File debug disimpan di '{debug_file}'.")
+
+        if gating_reason:
+            ck_note = " (cookies IG server juga perlu diperbarui)" if cookies_expired else ""
+            raise InstagramScraperException(
+                f"Konten Instagram ini dibatasi oleh Instagram di region/akses server ({gating_reason}){ck_note}."
+            )
+
+        if is_html_video:
+            ck_note = " Sesi cookies IG (ig.txt) kedaluwarsa sehingga fallback login gagal." if cookies_expired else ""
+            raise ParsingException(
+                f"Gagal mengekstrak video Reel/Instagram ({shortcode}) — hanya thumbnail yang tersedia dari Instagram.{ck_note}"
+            )
 
         if isinstance(last_error, InstagramScraperException):
             raise last_error
@@ -951,7 +1159,7 @@ class InstagramScraper:
             fn = f"{prefix}_{idx}.{ext}"
             fp = os.path.join(self.download_dir, fn)
             downloaded_files.append(fp)
-            tasks.append(self._download_single_file(m_item.url, fp))
+            tasks.append(self._download_single_file(m_item.url, fp, audio_url=m_item.audio_url))
 
         results = await asyncio.gather(*tasks)
         final_files = [p for p, ok in zip(downloaded_files, results) if ok]
@@ -1150,7 +1358,7 @@ class InstagramScraper:
                 full_path = os.path.join(self.download_dir, filename)
 
                 downloaded_paths.append(full_path)
-                tasks.append(self._download_single_file(item.url, full_path))
+                tasks.append(self._download_single_file(item.url, full_path, audio_url=item.audio_url))
 
             results = await asyncio.gather(*tasks)
             final_downloaded_files = [path for path, success in zip(downloaded_paths, results) if success]

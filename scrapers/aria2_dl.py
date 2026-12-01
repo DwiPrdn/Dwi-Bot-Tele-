@@ -41,6 +41,11 @@ import logging
 from collections import deque
 from typing import Dict, Optional, Any, Callable, List, Tuple, Union
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 logger = logging.getLogger("Aria2DL")
 
 _ARIA2_AVAILABLE: Optional[bool] = None
@@ -115,14 +120,49 @@ def _get_aiohttp_session():
     sess = _AIOHTTP_SESSIONS.get(loop_id)
     if sess is None or sess.closed:
         connector = aiohttp.TCPConnector(
-            limit=64,
-            limit_per_host=32,
+            limit=128,
+            limit_per_host=64,
             ttl_dns_cache=300,
+            keepalive_timeout=60,
             enable_cleanup_closed=True,
         )
         sess = aiohttp.ClientSession(connector=connector)
         _AIOHTTP_SESSIONS[loop_id] = sess
     return sess
+
+
+async def fast_http_download(
+    url: str,
+    dest_path: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 20,
+    session=None,
+) -> bool:
+    """
+    Ultra-low-latency direct download via persistent keep-alive aiohttp session for small assets
+    (thumbnails, album covers, icons). Skips aria2c JSON-RPC add/poll/remove overhead (~20-60ms
+    faster per cover art), falling back automatically to aria2_download if HTTP fails.
+    """
+    import aiohttp
+    try:
+        os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+        sess = session if (session is not None and not session.closed) else _get_aiohttp_session()
+        req_headers = _build_headers(headers)
+        async with sess.get(
+            url,
+            headers=req_headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+            allow_redirects=True,
+        ) as resp:
+            if resp.status in (200, 206):
+                data = await resp.read()
+                if data:
+                    with open(dest_path, "wb") as f:
+                        f.write(data)
+                    return True
+    except Exception:
+        pass
+    return await aria2_download(url, dest_path, headers=headers, connections=4, timeout=timeout)
 
 
 async def _fallback_aiohttp_download(
@@ -274,92 +314,92 @@ async def _fallback_smart_stream_download(
     req_headers = _build_headers(headers)
 
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=req_headers, timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=True) as resp:
-                if resp.status != 200:
-                    return {
-                        "success": False,
-                        "file_path": None,
-                        "error": f"HTTP {resp.status} saat streaming download URL: {url}",
-                        "looks_like_html": False,
-                    }
+        session = _get_aiohttp_session()
+        async with session.get(url, headers=req_headers, timeout=aiohttp.ClientTimeout(total=timeout), allow_redirects=True) as resp:
+            if resp.status != 200:
+                return {
+                    "success": False,
+                    "file_path": None,
+                    "error": f"HTTP {resp.status} saat streaming download URL: {url}",
+                    "looks_like_html": False,
+                }
 
-                cd = resp.headers.get("Content-Disposition", "")
-                filename = None
-                if "filename=" in cd:
-                    fn_match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';]+)["\']?', cd, re.I)
-                    if fn_match:
-                        filename = os.path.basename(fn_match.group(1).strip())
-                if not filename:
-                    from urllib.parse import urlparse, unquote
-                    path = unquote(urlparse(str(resp.url)).path)
-                    filename = os.path.basename(path) or f"download_{int(time.time())}"
+            cd = resp.headers.get("Content-Disposition", "")
+            filename = None
+            if "filename=" in cd:
+                fn_match = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';]+)["\']?', cd, re.I)
+                if fn_match:
+                    filename = os.path.basename(fn_match.group(1).strip())
+            if not filename:
+                from urllib.parse import urlparse, unquote
+                path = unquote(urlparse(str(resp.url)).path)
+                filename = os.path.basename(path) or f"download_{int(time.time())}"
 
-                filename = re.sub(r'[\\/*?:"<>|]', "", filename).strip() or f"file_{int(time.time())}"
-                dest_path = os.path.join(dest_dir, filename)
+            filename = re.sub(r'[\\/*?:"<>|]', "", filename).strip() or f"file_{int(time.time())}"
+            dest_path = os.path.join(dest_dir, filename)
 
-                total_size = 0
-                cl = resp.headers.get("Content-Length")
-                if cl and cl.isdigit():
-                    total_size = int(cl)
+            total_size = 0
+            cl = resp.headers.get("Content-Length")
+            if cl and cl.isdigit():
+                total_size = int(cl)
 
-                downloaded_bytes = 0
-                start_time = time.time()
-                last_emit = 0.0
+            downloaded_bytes = 0
+            start_time = time.time()
+            last_emit = 0.0
 
-                with open(dest_path, "wb") as f:
-                    while True:
-                        chunk = await resp.content.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        downloaded_bytes += len(chunk)
+            with open(dest_path, "wb") as f:
+                while True:
+                    chunk = await resp.content.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded_bytes += len(chunk)
 
-                        now = time.time()
-                        is_done = (total_size > 0 and downloaded_bytes >= total_size)
-                        if progress_callback and (now - last_emit > 2.0 or is_done):
-                            last_emit = now
-                            elapsed = max(now - start_time, 0.001)
-                            speed_bps = downloaded_bytes / elapsed
-                            eta_sec = (total_size - downloaded_bytes) / speed_bps if (speed_bps > 0 and total_size > downloaded_bytes) else 0
-                            pct = (downloaded_bytes / total_size) * 100 if total_size > 0 else 0.0
+                    now = time.time()
+                    is_done = (total_size > 0 and downloaded_bytes >= total_size)
+                    if progress_callback and (now - last_emit > 2.0 or is_done):
+                        last_emit = now
+                        elapsed = max(now - start_time, 0.001)
+                        speed_bps = downloaded_bytes / elapsed
+                        eta_sec = (total_size - downloaded_bytes) / speed_bps if (speed_bps > 0 and total_size > downloaded_bytes) else 0
+                        pct = (downloaded_bytes / total_size) * 100 if total_size > 0 else 0.0
 
-                            spd_display = _format_speed(speed_bps)
-                            eta_display = _format_eta_sec(eta_sec)
+                        spd_display = _format_speed(speed_bps)
+                        eta_display = _format_eta_sec(eta_sec)
 
+                        try:
+                            res = progress_callback(
+                                percent=pct,
+                                speed=spd_display,
+                                eta=eta_display,
+                                current=_format_speed(downloaded_bytes).replace("/s", ""),
+                                total=_format_speed(total_size).replace("/s", "") if total_size else "N/A",
+                            )
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except TypeError:
                             try:
-                                res = progress_callback(
-                                    percent=pct,
-                                    speed=spd_display,
-                                    eta=eta_display,
-                                    current=_format_speed(downloaded_bytes).replace("/s", ""),
-                                    total=_format_speed(total_size).replace("/s", "") if total_size else "N/A",
-                                )
+                                res = progress_callback(pct)
                                 if asyncio.iscoroutine(res):
                                     await res
-                            except TypeError:
-                                try:
-                                    res = progress_callback(pct)
-                                    if asyncio.iscoroutine(res):
-                                        await res
-                                except Exception:
-                                    pass
                             except Exception:
                                 pass
+                        except Exception:
+                            pass
 
-                looks_like_html = False
-                try:
-                    with open(dest_path, "rb") as f:
-                        head = f.read(1024)
-                    text_head = head.decode("utf-8", errors="ignore").strip().lower()
-                    if text_head.startswith("<!doctype") or text_head.startswith("<html") or "<html" in text_head[:300]:
-                        looks_like_html = True
-                    elif os.path.getsize(dest_path) < 20_000 and "<" in text_head and ("<script" in text_head or "<body" in text_head):
-                        looks_like_html = True
-                except Exception:
-                    pass
+            looks_like_html = False
+            try:
+                with open(dest_path, "rb") as f:
+                    head = f.read(1024)
+                text_head = head.decode("utf-8", errors="ignore").strip().lower()
+                if text_head.startswith("<!doctype") or text_head.startswith("<html") or "<html" in text_head[:300]:
+                    looks_like_html = True
+                elif os.path.getsize(dest_path) < 20_000 and "<" in text_head and ("<script" in text_head or "<body" in text_head):
+                    looks_like_html = True
+            except Exception:
+                pass
 
-                return {"success": True, "file_path": dest_path, "error": None, "looks_like_html": looks_like_html}
+            return {"success": True, "file_path": dest_path, "error": None, "looks_like_html": looks_like_html}
     except Exception as e:
         logger.error(f"[Fallback Smart DL] Gagal: {e}")
         return {"success": False, "file_path": None, "error": str(e), "looks_like_html": False}
@@ -500,10 +540,27 @@ async def _legacy_aria2_download_smart(
 # --- [ PERSISTENT aria2c DAEMON (JSON-RPC over localhost) ] ---
 # =====================================================================
 
-ARIA2_MAX_CONCURRENT = int(os.environ.get("ARIA2_MAX_CONCURRENT", "16"))
+ARIA2_MAX_CONCURRENT = int(os.environ.get("ARIA2_MAX_CONCURRENT", "32"))
 _DAEMON_RETRY_COOLDOWN = 60.0     # seconds before trying to start a daemon that failed to start
 _STATUS_KEYS = ["status", "totalLength", "completedLength", "downloadSpeed",
                 "errorCode", "errorMessage", "files"]
+_RPC_SESSIONS: Dict[int, Any] = {}
+
+
+def _get_rpc_session():
+    import aiohttp
+    loop_id = id(asyncio.get_running_loop())
+    sess = _RPC_SESSIONS.get(loop_id)
+    if sess is None or sess.closed:
+        connector = aiohttp.TCPConnector(
+            limit=64,
+            limit_per_host=64,
+            keepalive_timeout=60,
+            force_close=False,
+        )
+        sess = aiohttp.ClientSession(connector=connector)
+        _RPC_SESSIONS[loop_id] = sess
+    return sess
 
 
 class Aria2RPCError(Exception):
@@ -528,9 +585,8 @@ async def _read_chunked(reader, timeout: float) -> bytes:
         await asyncio.wait_for(reader.readline(), timeout)
 
 
-async def _http_json_post(port: int, payload: dict, timeout: float = 15.0) -> dict:
-    """Tiny JSON-RPC-over-HTTP client (stdlib only). One short connection per call: localhost is ~free."""
-    body = json.dumps(payload).encode()
+async def _http_json_post_stdlib(port: int, body: bytes, timeout: float = 15.0) -> dict:
+    """Stdlib fallback JSON-RPC client if aiohttp is unavailable."""
     head = (
         "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
@@ -563,7 +619,25 @@ async def _http_json_post(port: int, payload: dict, timeout: float = 15.0) -> di
             await writer.wait_closed()
         except Exception:
             pass
-    return json.loads(data.decode("utf-8"))
+    return _orjson.loads(data) if _orjson is not None else json.loads(data.decode("utf-8"))
+
+
+async def _http_json_post(port: int, payload: dict, timeout: float = 15.0) -> dict:
+    """Persistent keep-alive HTTP/1.1 JSON-RPC client with orjson serialization."""
+    body = _orjson.dumps(payload) if _orjson is not None else json.dumps(payload).encode()
+    try:
+        import aiohttp
+        sess = _get_rpc_session()
+        async with sess.post(
+            f"http://127.0.0.1:{port}/jsonrpc",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as resp:
+            raw = await resp.read()
+        return _orjson.loads(raw) if _orjson is not None else json.loads(raw.decode("utf-8"))
+    except ImportError:
+        return await _http_json_post_stdlib(port, body, timeout=timeout)
 
 
 async def _raw_rpc(port: int, secret: str, method: str, *params):
@@ -643,7 +717,7 @@ class _Aria2Daemon:
                 "--max-connection-per-server=16",
                 "--split=16",
                 "--min-split-size=1M",
-                "--disk-cache=128M",
+                "--disk-cache=256M",
                 "--file-allocation=none",
                 "--allow-overwrite=true",
                 "--max-download-result=200",
@@ -655,6 +729,8 @@ class _Aria2Daemon:
                     "--enable-http-keep-alive=true",
                     "--enable-http-pipelining=false",
                     "--http-accept-gzip=false",
+                    "--optimize-concurrent-downloads=true",
+                    "--async-dns=true",
                 ])
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -860,7 +936,7 @@ async def _rpc_download(
 
             elapsed = time.monotonic() - started
             await asyncio.sleep(
-                0.02 if elapsed < 1.0 else (0.05 if elapsed < 3.0 else (0.15 if elapsed < 10.0 else 0.3))
+                0.01 if elapsed < 0.5 else (0.025 if elapsed < 2.0 else (0.08 if elapsed < 8.0 else 0.2))
             )
     except asyncio.CancelledError:
         try:

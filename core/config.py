@@ -38,7 +38,7 @@ KNOWN_BOT_COMMANDS = frozenset({
     "addsu", "rmsu", "bl", "unbl", "perm", "permlist",
     "statusai", "setstyle", "vidset", "draw", "msc",
     "aigv", "aigm", "asupopt", "asupan", "ban", "info",
-    "praytime", "stats", "mirror", "snatch", "qu",
+    "praytime", "stats", "mirror", "snatch", "stwa", "tele2wa", "t2wa", "qu",
     "racing", "f1", "motogp",
     "filter", "stopall", "stop", "filters",
     "save", "get", "notes", "clear", "notereply", "notesreply",

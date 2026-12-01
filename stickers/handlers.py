@@ -20,8 +20,18 @@ from core.config import (
     logger,
 )
 from core.db import get_user_res
+from core.formatting import humanize_bytes, progress_upload
+from uploader import fast_telethon
 from stickers.snatcher import SNATCH_SESSIONS
 from stickers.quote import render_quote_bubble, render_multi_quote_bubble
+from stickers.tele2wa import (
+    TELE2WA_SESSIONS,
+    WA_MAX_PER_PACK,
+    cleanup_old_tele2wa_sessions,
+    extract_pack_short_name,
+    fetch_telegram_sticker_set,
+    convert_sticker_pack_to_wa,
+)
 from scrapers.tiktok import TikTokScraper
 from scrapers.ig import InstagramScraper
 from scrapers.twitter import TwitterScraper
@@ -590,3 +600,375 @@ def register_stickers(app):
         except Exception as e:
             logger.error(f"[cmd_qu] Error: {e}", exc_info=True)
             await status_msg.edit(f"❌ **Gagal membuat stiker quotation:**\n`{str(e)[:200]}`", parse_mode='md')
+
+    # =========================================================================
+    # --- [ TELEGRAM STICKER PACK -> WHATSAPP CONVERTER (/stwa, /tele2wa) ] ---
+    # =========================================================================
+
+    def _parse_sticker_range(raw_text: str, total: int) -> list:
+        """Parse selection strings like '1-30', '1, 2, 7', '1-5 and 10' into sorted 0-based indices."""
+        if not raw_text:
+            return []
+        cleaned = raw_text.strip().lower()
+        cleaned = re.sub(r'\b(?:and|dan)\b|[&+;]', ',', cleaned)
+        cleaned = re.sub(r'\b(?:to|sampai|sd)\b|~', '-', cleaned)
+        if not re.fullmatch(r'[\d,\-\s]+', cleaned):
+            return []
+        out = set()
+        for tok in re.split(r'[\s,]+', cleaned):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if '-' in tok:
+                pts = tok.split('-')
+                if len(pts) != 2 or not pts[0].isdigit() or not pts[1].isdigit():
+                    continue
+                a, b = int(pts[0]), int(pts[1])
+                if a > b:
+                    a, b = b, a
+                for n in range(max(1, a), min(total, b) + 1):
+                    out.add(n - 1)
+            elif tok.isdigit():
+                n = int(tok)
+                if 1 <= n <= total:
+                    out.add(n - 1)
+        return sorted(out)
+
+    async def _run_tele2wa_job(
+        msg,
+        sid: str,
+        sess: dict,
+        indices: list,
+        export_format: str = "wastickers",
+        force_static: bool = False,
+    ):
+        sess["running"] = True
+        sess["cancelled"] = False
+        chat_id = sess["chat_id"]
+        uid = sess["uid"]
+        pack_data = sess["pack_data"]
+        author = sess["author"]
+        work_dir = f"{DBBOT}downloads/tele2wa_{uid}_{int(time.time() * 1000)}"
+        os.makedirs(work_dir, exist_ok=True)
+
+        stop_btn = [[Button.inline("🛑 Stop & Kemas Sekarang", data=f"t2wa_stop:{sid}".encode())]]
+        mode_lbl = "ZIP WebP 512×512" if export_format == "zip" else ("Statis .wastickers" if force_static else ".wastickers")
+        ui_lock = asyncio.Lock()
+        last_ui = [0.0]
+
+        async def _on_prog(done=0, total=1, ok=0, fail=0, elapsed=0.0):
+            now = time.monotonic()
+            force = (done == 0 or done >= total)
+            if not force and (now - last_ui[0] < 1.6 or ui_lock.locked()):
+                return
+            async with ui_lock:
+                last_ui[0] = time.monotonic()
+                pct = (done / max(total, 1)) * 100.0
+                filled = int(round(pct / 10.0))
+                bar = "█" * filled + "░" * (10 - filled)
+                try:
+                    await msg.edit(
+                        f"🔄 <b>Mengonversi Stiker ke WhatsApp ({mode_lbl})</b>\n"
+                        f"📦 <b>{html.escape(pack_data['title'])}</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"<code>[{bar}] {done}/{total} ({pct:.0f}%)</code>  ·  ⏱ <code>{elapsed:.0f}s</code>\n"
+                        f"✅ Berhasil: <b>{ok}</b>  |  ❌ Gagal: <b>{fail}</b>",
+                        buttons=stop_btn if done < total else None,
+                        parse_mode='html',
+                    )
+                except Exception:
+                    pass
+
+        try:
+            res = await convert_sticker_pack_to_wa(
+                app,
+                pack_data=pack_data,
+                work_dir=work_dir,
+                indices=indices,
+                author=author,
+                export_format=export_format,
+                force_static=force_static,
+                progress_callback=_on_prog,
+                cancel_check=lambda: bool(sess.get("cancelled")),
+            )
+
+            if not res.get("success") or not res.get("data", {}).get("outputs"):
+                err = res.get("error", "Konversi gagal.")
+                await msg.edit(
+                    f"❌ <b>Gagal mengonversi Sticker Pack ke WhatsApp:</b>\n<code>{html.escape(str(err)[:200])}</code>",
+                    buttons=None,
+                    parse_mode='html',
+                )
+                return
+
+            data = res["data"]
+            outputs = data["outputs"]
+            elapsed = data["elapsed"]
+            ok_total = data["ok_count"]
+            fail_total = data["fail_count"]
+            req_total = data["total_requested"]
+
+            for out in outputs:
+                fpath = out["file_path"]
+                fsize = os.path.getsize(fpath)
+                thumb_p = out.get("thumb") if (out.get("thumb") and os.path.exists(out.get("thumb"))) else None
+                part_lbl = f" [{out['part_index']}/{out['part_total']}]" if out["part_total"] > 1 else ""
+
+                up_start = time.time()
+                if hasattr(progress_upload, "last_updates"):
+                    progress_upload.last_updates.pop(getattr(msg, "id", 0), None)
+                uploaded = await fast_telethon.fast_upload(
+                    app,
+                    fpath,
+                    progress_callback=lambda c, t, pl=part_lbl, st=up_start: progress_upload(
+                        c, t, msg, st, action=f"📤 Uploading WhatsApp Pack{pl}..."
+                    ),
+                )
+
+                min_warn = (
+                    "\n⚠️ <i>Catatan: WhatsApp mensyaratkan minimal 3 stiker dalam 1 pack.</i>"
+                    if (export_format == "wastickers" and out["count"] < 3)
+                    else ""
+                )
+                howto = (
+                    "\n📲 <b>Cara Import ke WhatsApp:</b>\n"
+                    "Buka file <code>.wastickers</code> ini dengan <b>Sticker Maker</b> / <b>WStickers</b> / <b>Personal Stickers</b> → ketuk <b>Add to WhatsApp</b>."
+                    if export_format == "wastickers"
+                    else "\n📁 <i>Ekstrak ZIP untuk mendapatkan file WebP 512×512 siap pakai WhatsApp.</i>"
+                )
+                caption = (
+                    f"💚 <b>WhatsApp Sticker Pack{part_lbl}</b>\n"
+                    f"📦 <b>{html.escape(out['title'])}</b>\n"
+                    f"👤 <b>Author:</b> <code>{html.escape(author)}</code>\n"
+                    f"🎨 <b>Tipe:</b> {out['kind_label']}  ·  <b>{out['count']}</b> stiker"
+                    + (f" (Total: {ok_total}/{req_total})" if out["part_total"] > 1 else "")
+                    + f"\n💾 <b>Ukuran:</b> <code>{humanize_bytes(fsize)}</code>  ·  ⏱ <code>{elapsed:.1f}s</code>"
+                    + (f"  |  ❌ Gagal: {fail_total}" if (fail_total and out["part_index"] == out["part_total"]) else "")
+                    + min_warn
+                    + howto
+                    + f"\n\nConverted via /stwa @{BOT_USERNAME}"
+                )
+
+                await app.send_file(
+                    chat_id,
+                    file=uploaded,
+                    thumb=thumb_p,
+                    caption=caption,
+                    parse_mode='html',
+                    force_document=True,
+                    part_size_kb=512,
+                )
+
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            logger.error(f"[Tele2WA] Job error: {e}", exc_info=True)
+            try:
+                await msg.edit(
+                    f"❌ <b>Error saat mengonversi ke WhatsApp:</b>\n<code>{html.escape(str(e)[:150])}</code>",
+                    buttons=None,
+                    parse_mode='html',
+                )
+            except Exception:
+                pass
+        finally:
+            sess["running"] = False
+            TELE2WA_SESSIONS.pop(sid, None)
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    @app.on(events.NewMessage(pattern=cmd_pat(r"(?:stwa|tele2wa|t2wa)", r"(?:\s+([\s\S]*))?", prefixes="/!.")))
+    async def cmd_tele2wa(event):
+        """Convert Telegram Sticker Pack (static/video/animated TGS) to WhatsApp (.wastickers / WebP ZIP)."""
+        cleanup_old_tele2wa_sessions()
+        uid = event.sender_id
+        raw_arg = (event.pattern_match.group(1) or "").strip()
+        reply = await event.get_reply_message()
+
+        # Check if replying to a Telegram sticker
+        has_reply_sticker = bool(reply and getattr(reply, "document", None) and any(
+            isinstance(a, DocumentAttributeSticker) for a in (getattr(reply.document, "attributes", None) or [])
+        ))
+
+        short_name = None
+        custom_author = ""
+
+        if has_reply_sticker:
+            # All argument text becomes optional custom author name
+            custom_author = raw_arg.strip()
+        elif raw_arg:
+            # First token may be link t.me/addstickers/<name> or pack short_name; remainder is optional custom author
+            parts = raw_arg.split(maxsplit=1)
+            short_name = extract_pack_short_name(parts[0])
+            if short_name:
+                custom_author = parts[1].strip() if len(parts) > 1 else ""
+        elif reply and reply.text:
+            short_name = extract_pack_short_name(reply.text)
+
+        if not has_reply_sticker and not short_name:
+            guide = (
+                "💚 <b>Converter Sticker Pack Telegram → WhatsApp (/stwa)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                "Ubah seluruh Sticker Pack Telegram (<b>Statis, Video WEBM, & Animasi TGS</b>) menjadi file <code>.wastickers</code> siap import ke WhatsApp!\n\n"
+                "<b>📌 Cara Pakai:</b>\n"
+                "1. <b>Reply Stiker Telegram:</b>\n"
+                "   Balas stiker apa saja dengan <code>/stwa</code>\n"
+                "   Atau dengan nama pembuat custom: <code>/stwa NamaKamu</code>\n\n"
+                "2. <b>Kirim Link Sticker Pack:</b>\n"
+                "   <code>/stwa https://t.me/addstickers/NamaPack</code>\n"
+                "   <code>/stwa https://t.me/addstickers/NamaPack NamaKamu</code>\n\n"
+                "3. <b>Kirim Short Name Pack:</b>\n"
+                "   <code>/stwa NamaPack</code>\n\n"
+                "✨ <i>Otomatis 512×512 transparan, ukuran sesuai batas WA (≤100KB statis / ≤500KB animasi), pisah otomatis statis vs animasi, dan split per 30 stiker!</i>"
+            )
+            return await event.reply(guide, parse_mode='html')
+
+        status_msg = await event.reply("🔍 <code>Membaca Sticker Pack Telegram...</code>", parse_mode='html')
+        fetched = await fetch_telegram_sticker_set(
+            app,
+            short_name=short_name,
+            reply_msg=reply if has_reply_sticker else None,
+        )
+        if not fetched.get("success"):
+            return await status_msg.edit(
+                f"❌ <b>Gagal membaca Sticker Pack:</b>\n<code>{html.escape(fetched.get('error', 'Error'))}</code>",
+                parse_mode='html',
+            )
+
+        pdata = fetched["data"]
+        counts = pdata["counts"]
+        total = pdata["total"]
+        author = custom_author[:64] if custom_author else f"@{BOT_USERNAME}"
+
+        # Estimate .wastickers part count (respecting static/anim separation & 30-per-pack WA limit)
+        n_stat = counts["static"]
+        n_anim = counts["webm"] + counts["tgs"]
+        est_parts = (
+            ((n_stat + WA_MAX_PER_PACK - 1) // WA_MAX_PER_PACK if n_stat else 0)
+            + ((n_anim + WA_MAX_PER_PACK - 1) // WA_MAX_PER_PACK if n_anim else 0)
+        )
+
+        breakdown = []
+        if counts["static"]:
+            breakdown.append(f"🖼️ Statis: <b>{counts['static']}</b>")
+        if counts["webm"]:
+            breakdown.append(f"🎬 Video: <b>{counts['webm']}</b>")
+        if counts["tgs"]:
+            breakdown.append(f"✨ Animasi TGS: <b>{counts['tgs']}</b>")
+
+        sid = f"{uid}_{int(time.time() * 1000) % 1000000}"
+        sess = {
+            "uid": uid,
+            "chat_id": status_msg.chat_id,
+            "msg_id": status_msg.id,
+            "pack_data": pdata,
+            "author": author,
+            "created_at": time.time(),
+            "running": False,
+            "cancelled": False,
+        }
+        TELE2WA_SESSIONS[sid] = sess
+
+        preview_txt = (
+            f"💚 <b>Telegram → WhatsApp Sticker Converter</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📦 <b>Pack:</b> <a href=\"https://t.me/addstickers/{pdata['short_name']}\">{html.escape(pdata['title'])}</a>\n"
+            f"📊 <b>Total:</b> <b>{total}</b> stiker  ({', '.join(breakdown)})\n"
+            f"👤 <b>Author WA:</b> <code>{html.escape(author)}</code>\n"
+            f"🗂️ <b>Output:</b> ~<b>{est_parts}</b> file <code>.wastickers</code> (maks 30/pack)"
+            + ("\n⚠️ <i>Pack campuran (Statis + Animasi) akan dipisah otomatis agar diterima WhatsApp.</i>" if (n_stat and n_anim) else "")
+            + "\n\n<i>💡 Pilih tombol di bawah, atau reply pesan ini dengan rentang nomor (misal:</i> <code>1-30</code> · <code>1, 5, 10-20</code><i>)</i>"
+        )
+
+        buttons = [
+            [Button.inline(f"📦 Convert Semua ({total} stiker · .wastickers)", data=f"t2wa_all:{sid}".encode())],
+        ]
+        row2 = []
+        if total > WA_MAX_PER_PACK:
+            row2.append(Button.inline(f"⚡ 1-{WA_MAX_PER_PACK} Saja (.wastickers)", data=f"t2wa_30:{sid}".encode()))
+        if n_anim > 0:
+            row2.append(Button.inline("🖼️ Versi Statis Saja", data=f"t2wa_static:{sid}".encode()))
+        if row2:
+            buttons.append(row2)
+        buttons.append([
+            Button.inline("📁 Export ZIP WebP", data=f"t2wa_zip:{sid}".encode()),
+            Button.inline("❌ Batal", data=f"t2wa_cancel:{sid}".encode()),
+        ])
+
+        await status_msg.edit(preview_txt, buttons=buttons, parse_mode='html', link_preview=False)
+
+    @app.on(events.CallbackQuery(pattern=rb"^t2wa_(all|30|static|zip|cancel|stop):(.+)$"))
+    async def cb_tele2wa(event):
+        m = re.match(r"^t2wa_(all|30|static|zip|cancel|stop):(.+)$", event.data.decode("utf-8"))
+        if not m:
+            return
+        action, sid = m.group(1), m.group(2)
+        sess = TELE2WA_SESSIONS.get(sid)
+        if not sess:
+            return await event.answer("⚠️ Sesi konversi sudah kedaluwarsa. Jalankan /stwa lagi.", alert=True)
+        if event.sender_id != sess["uid"]:
+            return await event.answer("⚠️ Hanya pengguna yang menjalankan /stwa yang bisa memilih.", alert=True)
+
+        if action == "stop":
+            sess["cancelled"] = True
+            return await event.answer("🛑 Menghentikan & mengemas stiker yang sudah selesai...")
+
+        if action == "cancel":
+            TELE2WA_SESSIONS.pop(sid, None)
+            await event.answer("Dibatalkan.")
+            return await event.edit("❌ <b>Konversi stiker ke WhatsApp dibatalkan.</b>", buttons=None, parse_mode='html')
+
+        if sess.get("running"):
+            return await event.answer("⏳ Konversi sedang berjalan, harap tunggu...", alert=True)
+
+        total = sess["pack_data"]["total"]
+        msg = await event.get_message()
+        if action == "all":
+            await event.answer("🚀 Memulai konversi semua stiker...")
+            asyncio.create_task(_run_tele2wa_job(msg, sid, sess, list(range(total)), export_format="wastickers", force_static=False))
+        elif action == "30":
+            await event.answer(f"🚀 Mengonversi 1-{min(WA_MAX_PER_PACK, total)} stiker...")
+            asyncio.create_task(_run_tele2wa_job(msg, sid, sess, list(range(min(WA_MAX_PER_PACK, total))), export_format="wastickers", force_static=False))
+        elif action == "static":
+            await event.answer("🖼️ Mengonversi ke versi statis (.wastickers)...")
+            asyncio.create_task(_run_tele2wa_job(msg, sid, sess, list(range(total)), export_format="wastickers", force_static=True))
+        elif action == "zip":
+            await event.answer("📁 Mengonversi ke ZIP WebP 512×512...")
+            asyncio.create_task(_run_tele2wa_job(msg, sid, sess, list(range(total)), export_format="zip", force_static=False))
+
+    @app.on(events.NewMessage())
+    async def tele2wa_range_reply_handler(event):
+        """Allow replying directly to the /stwa preview message with sticker numbers like '1-30' or '1, 4, 8-12'."""
+        if not TELE2WA_SESSIONS or not event.is_reply or not event.raw_text:
+            return
+        reply_id = event.reply_to_msg_id
+        if not reply_id:
+            return
+
+        matched_sid, matched_sess = None, None
+        for sid, sess in list(TELE2WA_SESSIONS.items()):
+            if (
+                sess.get("chat_id") == event.chat_id
+                and sess.get("msg_id") == reply_id
+                and sess.get("uid") == event.sender_id
+                and not sess.get("running")
+            ):
+                matched_sid, matched_sess = sid, sess
+                break
+        if not matched_sess:
+            return
+
+        indices = _parse_sticker_range(event.raw_text, matched_sess["pack_data"]["total"])
+        if not indices:
+            return
+
+        try:
+            menu_msg = await app.get_messages(event.chat_id, ids=reply_id)
+        except Exception:
+            menu_msg = None
+        if not menu_msg:
+            return
+
+        asyncio.create_task(_run_tele2wa_job(menu_msg, matched_sid, matched_sess, indices, export_format="wastickers", force_static=False))
+        raise events.StopPropagation

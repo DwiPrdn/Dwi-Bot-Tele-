@@ -5,7 +5,7 @@ import asyncio
 import logging
 import aiohttp
 from typing import Dict, Any, List, Optional, Tuple
-from .aria2_dl import aria2_download
+from .aria2_dl import aria2_download, _get_aiohttp_session
 
 logger = logging.getLogger(__name__)
 
@@ -227,30 +227,35 @@ class TwitterScraper:
                 "error": "Tidak ditemukan foto atau video di postingan Twitter/X ini (hanya teks atau link luar)."
             }
 
-        # Download media files
-        downloaded_files = []
+        # Download ALL media files IN PARALLEL while preserving original order
         dl_headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Referer": "https://x.com/"
         }
 
-        for idx, (m_url, ext) in enumerate(media_items):
+        async def _dl_one_tw(idx: int, m_url: str, ext: str):
             file_path = f"{self.download_dir}/{tweet_id}_{idx}.{ext}"
             ok = await aria2_download(m_url, file_path, headers=dl_headers)
             if ok and os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-                downloaded_files.append(file_path)
-            else:
-                logger.warning(f"[Twitter] Aria2 download failed for {m_url}, trying direct aiohttp...")
-                try:
-                    async with aiohttp.ClientSession(headers=dl_headers) as dl_session:
-                        async with dl_session.get(m_url) as r:
-                            if r.status == 200:
-                                with open(file_path, "wb") as f:
-                                    f.write(await r.read())
-                                if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
-                                    downloaded_files.append(file_path)
-                except Exception as dl_err:
-                    logger.error(f"[Twitter] Direct aiohttp download failed: {dl_err}")
+                return file_path
+            logger.warning(f"[Twitter] Aria2 download failed for {m_url}, trying direct aiohttp...")
+            try:
+                dl_session = _get_aiohttp_session()
+                async with dl_session.get(m_url, headers=dl_headers, timeout=aiohttp.ClientTimeout(total=30)) as r:
+                    if r.status == 200:
+                        with open(file_path, "wb") as f:
+                            f.write(await r.read())
+                        if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+                            return file_path
+            except Exception as dl_err:
+                logger.error(f"[Twitter] Direct aiohttp download failed: {dl_err}")
+            return None
+
+        dl_results = await asyncio.gather(
+            *[_dl_one_tw(idx, m_url, ext) for idx, (m_url, ext) in enumerate(media_items)],
+            return_exceptions=True,
+        )
+        downloaded_files = [p for p in dl_results if isinstance(p, str) and p]
 
         if not downloaded_files:
             return {

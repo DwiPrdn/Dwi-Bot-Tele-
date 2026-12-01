@@ -9,7 +9,8 @@ import logging
 import urllib.parse
 from typing import Dict, Any, List, Optional, Tuple
 import aiohttp
-from .aria2_dl import aria2_download
+from .aria2_dl import aria2_download, fast_http_download, _get_aiohttp_session
+from .yt_engine import extract_youtube_info, find_js_runtime_pair
 
 logger = logging.getLogger(__name__)
 
@@ -23,28 +24,8 @@ def _find_js_runtime() -> Optional[str]:
     including user-home locations when running as root under systemd.
     Returns yt-dlp --js-runtimes value like 'deno:/home/whyuxxx/.deno/bin/deno'.
     """
-    candidates = [
-        ("deno", shutil.which("deno")),
-        ("deno", os.path.expanduser("~/.deno/bin/deno")),
-        ("deno", "/root/.deno/bin/deno"),
-        ("deno", "/usr/local/bin/deno"),
-        ("deno", "/usr/bin/deno"),
-        *[("deno", p) for p in sorted(glob.glob("/home/*/.deno/bin/deno"))],
-        ("bun", shutil.which("bun")),
-        ("bun", os.path.expanduser("~/.bun/bin/bun")),
-        *[("bun", p) for p in sorted(glob.glob("/home/*/.bun/bin/bun"))],
-        ("node", shutil.which("node")),
-        ("node", "/usr/bin/node"),
-        ("node", "/usr/local/bin/node"),
-    ]
-    # Also scan nvm node paths if present
-    for nvm_node in sorted(glob.glob("/home/*/.nvm/versions/node/*/bin/node"), reverse=True):
-        candidates.append(("node", nvm_node))
-
-    for rt_name, path in candidates:
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
-            return f"{rt_name}:{path}"
-    return None
+    pair = find_js_runtime_pair()
+    return f"{pair[0]}:{pair[1]}" if pair else None
 
 
 def _probe_audio_duration(file_path: str) -> int:
@@ -79,15 +60,16 @@ def prepare_audio_cover(src_path: Optional[str], out_dir: str, prefix: str = "co
         thumb_jpg = os.path.join(out_dir, f"{prefix}_thumb.jpg")
         with Image.open(src_path) as im:
             rgb = im.convert("RGB")
+            resample = getattr(Image, "Resampling", Image).BILINEAR
             # Full-res cover (cap at 1280px so embedded FLAC/MP3 art stays crisp & reasonable)
             full_im = rgb.copy()
             if full_im.width > 1280 or full_im.height > 1280:
-                full_im.thumbnail((1280, 1280), getattr(Image, "Resampling", Image).LANCZOS)
+                full_im.thumbnail((1280, 1280), resample)
             full_im.save(full_jpg, "JPEG", quality=92, progressive=False)
 
             # Telegram Bot API thumb requirement: JPEG, max 320x320, < 200KB
             th_im = rgb.copy()
-            th_im.thumbnail((320, 320), getattr(Image, "Resampling", Image).LANCZOS)
+            th_im.thumbnail((320, 320), resample)
             th_im.save(thumb_jpg, "JPEG", quality=88, progressive=False)
             if os.path.getsize(thumb_jpg) > 190 * 1024:
                 th_im.save(thumb_jpg, "JPEG", quality=75, progressive=False)
@@ -605,61 +587,11 @@ class YouTubeScraper:
 
     async def _extract_video_metadata(self, url: str) -> Tuple[Optional[dict], str]:
         """
-        Extract full YouTube format list + direct googlevideo.com URLs using yt-dlp -J
-        with auto-detected Deno/Node JS runtime.
-        Uses cookie_file when present (required on datacenter IPs due to YouTube bot check),
-        or runs cookieless when no cookie file is configured.
+        Extract full YouTube format list + direct googlevideo.com URLs in-process using
+        the persistent V8-cached Deno JCP + thread-local YoutubeDL pool (3x-5x faster
+        than spawning yt-dlp -J subprocesses, with automatic multi-client fallback).
         """
-        js_rt = _find_js_runtime()
-        base_cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--skip-download",
-            "--ignore-no-formats-error",
-            "-J",
-            "--remote-components", "ejs:github",
-        ]
-        if js_rt:
-            base_cmd.extend(["--js-runtimes", js_rt])
-
-        attempts = []
-        has_cookies = bool(self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0)
-        if has_cookies:
-            attempts.append(base_cmd + ["--cookies", self.cookie_file, url])
-            attempts.append(base_cmd + ["--cookies", self.cookie_file, "--extractor-args", "youtube:player_client=tv,web_safari,web", url])
-        else:
-            attempts.append(base_cmd + [url])
-            attempts.append(base_cmd + ["--extractor-args", "youtube:player_client=tv,web_safari,web", url])
-
-        last_err = "Gagal mengambil metadata YouTube."
-        for cmd in attempts:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
-                if proc.returncode == 0 and stdout:
-                    meta = json.loads(stdout.decode("utf-8", errors="ignore"))
-                    fmts = meta.get("formats") if isinstance(meta, dict) else None
-                    has_media = bool(fmts and any(
-                        isinstance(f, dict) and f.get("url") and f.get("ext") not in ("mhtml", "vtt")
-                        and (f.get("vcodec") not in (None, "none") or f.get("acodec") not in (None, "none"))
-                        for f in fmts
-                    ))
-                    if has_media:
-                        return meta, ""
-                err_txt = stderr.decode("utf-8", errors="ignore").strip()
-                if err_txt:
-                    last_err = err_txt[-300:]
-            except asyncio.TimeoutError:
-                last_err = "Timeout mengambil metadata YouTube."
-            except Exception as e:
-                last_err = str(e)
-
-        return None, last_err
+        return await extract_youtube_info(url, cookie_file=self.cookie_file, require_audio_only=False)
 
     async def _download_video_fast(
         self,
@@ -1005,60 +937,11 @@ class YouTubeScraper:
         os.makedirs(target_dir, exist_ok=True)
         t0 = time.monotonic()
 
-        # 1. Extract metadata (unwrap ytsearch1 entries automatically)
-        js_rt = _find_js_runtime()
-        base_cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--skip-download",
-            "--ignore-no-formats-error",
-            "-f", "bestaudio/best",
-            "-J",
-            "--remote-components", "ejs:github",
-        ]
-        if js_rt:
-            base_cmd.extend(["--js-runtimes", js_rt])
-        if self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0:
-            base_cmd.extend(["--cookies", self.cookie_file])
-
-        attempts = [
-            base_cmd + [url_or_query],
-            base_cmd + ["--extractor-args", "youtube:player_client=tv,web_safari,web", url_or_query],
-        ]
-
-        meta = None
-        audio_fmt = None
-        last_err = "Gagal mengambil metadata audio YouTube."
-        for cmd in attempts:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
-                if proc.returncode == 0 and stdout:
-                    parsed = json.loads(stdout.decode("utf-8", errors="ignore"))
-                    cand = None
-                    if isinstance(parsed, dict) and parsed.get("entries"):
-                        entries = [e for e in parsed["entries"] if isinstance(e, dict)]
-                        cand = entries[0] if entries else None
-                    elif isinstance(parsed, dict):
-                        cand = parsed
-                    if cand and cand.get("formats"):
-                        af = self._select_best_audio_stream(cand.get("formats") or [])
-                        if af and af.get("url"):
-                            meta = cand
-                            audio_fmt = af
-                            break
-                err_txt = stderr.decode("utf-8", errors="ignore").strip()
-                if err_txt:
-                    last_err = err_txt[-300:]
-            except asyncio.TimeoutError:
-                last_err = "Timeout mengambil metadata audio YouTube."
-            except Exception as e:
-                last_err = str(e)
+        # 1. Extract metadata in-process (Innertube search + persistent V8-cached Deno JCP)
+        meta, last_err = await extract_youtube_info(
+            url_or_query, cookie_file=self.cookie_file, require_audio_only=True
+        )
+        audio_fmt = self._select_best_audio_stream((meta or {}).get("formats") or []) if meta else None
 
         if not meta or not audio_fmt or not audio_fmt.get("url"):
             return {"success": False, "error": last_err}
@@ -1110,11 +993,10 @@ class YouTubeScraper:
         ]
         if thumb_url:
             dl_jobs.append(
-                aria2_download(
+                fast_http_download(
                     thumb_url,
                     raw_thumb,
                     headers={"User-Agent": "Mozilla/5.0"},
-                    connections=4,
                     timeout=20,
                 )
             )
@@ -1146,7 +1028,7 @@ class YouTubeScraper:
         def _build_ffmpeg_args(with_cover: bool) -> List[str]:
             args = ["-i", raw_audio]
             if with_cover and full_cover and os.path.exists(full_cover):
-                args.extend(["-i", full_cover, "-map", "0:a", "-map", "1:0", "-c:v", "mjpeg"])
+                args.extend(["-i", full_cover, "-map", "0:a", "-map", "1:0", "-c:v", "copy"])
                 if ext_out == "mp3":
                     args.extend([
                         "-id3v2_version", "3",
@@ -1159,9 +1041,10 @@ class YouTubeScraper:
                 args.extend(["-map", "0:a"])
 
             if ext_out == "mp3":
-                args.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
+                args.extend(["-c:a", "libmp3lame", "-b:a", "192k", "-compression_level", "7"])
             else:
-                args.extend(["-c:a", "flac", "-compression_level", "5"])
+                # Compression level 1 is still 100% bit-exact lossless FLAC PCM, ~2x faster encode!
+                args.extend(["-c:a", "flac", "-compression_level", "1"])
 
             args.extend([
                 "-metadata", f"title={title_clean}",

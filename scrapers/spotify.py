@@ -10,8 +10,9 @@ from dataclasses import dataclass, asdict
 from urllib.parse import urlparse
 import aiohttp
 from bs4 import BeautifulSoup
-from .aria2_dl import aria2_download
+from .aria2_dl import aria2_download, fast_http_download, _get_aiohttp_session
 from .youtube import _find_js_runtime, prepare_audio_cover, _probe_audio_duration, YouTubeScraper
+from .yt_engine import extract_youtube_info
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,11 +69,18 @@ class SpotifyPostData:
         return asdict(self)
 
 
+MAX_COLLECTION_TRACKS = 1000
+_SPOTIFY_API_TOKEN_CACHE: Dict[str, Any] = {"token": "", "expires_at": 0.0}
+
+
 class SpotifyScraper:
     """
     Scraper untuk platform Spotify (open.spotify.com, spotify.link).
     Mengambil metadata resmi dari Spotify (judul, artis, album, cover HD, durasi),
-    lalu mengunduh audio berkualitas tinggi dan menyematkan metadata serta album art via FFmpeg.
+    mendukung single track, album, dan playlist hingga 1.000 lagu (via Spotify Web API
+    Client Credentials jika SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET diatur di .env,
+    dengan fallback otomatis ke embed publik hingga 100 lagu), lalu mengunduh audio
+    berkualitas tinggi (MP3 320k) lengkap dengan metadata & cover art via FFmpeg.
     """
 
     def __init__(
@@ -101,28 +109,237 @@ class SpotifyScraper:
                         return kind, item_id, resolved_url
         return "unknown", "", resolved_url
 
-    async def fetch_track_cover(self, track_id: str, fallback_cover: str = "") -> str:
+    async def fetch_track_cover(
+        self,
+        track_id: str,
+        fallback_cover: str = "",
+        http_session: Optional[aiohttp.ClientSession] = None,
+    ) -> str:
         """Fetch official Spotify cover thumbnail for a single track via oEmbed (fast ~80ms)."""
         if not track_id:
             return fallback_cover
+        oembed_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/track/{track_id}"
+        headers = {"User-Agent": USER_AGENTS[0]}
         try:
-            oembed_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/track/{track_id}"
-            headers = {"User-Agent": USER_AGENTS[0]}
-            async with aiohttp.ClientSession() as session:
-                async with session.get(oembed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        thumb = data.get("thumbnail_url") or ""
-                        if thumb:
-                            return thumb
+            sess = http_session if (http_session is not None and not http_session.closed) else _get_aiohttp_session()
+            async with sess.get(oembed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    thumb = data.get("thumbnail_url") or ""
+                    if thumb:
+                        return thumb
         except Exception:
             pass
         return fallback_cover
 
-    async def get_collection_info(self, url: str) -> Dict[str, Any]:
+    async def _get_web_api_token(self, session: aiohttp.ClientSession) -> Optional[str]:
         """
-        Extract metadata and track list for a Spotify playlist or album
-        from open.spotify.com/embed/{playlist|album}/{id} (up to 100 tracks, no API key required).
+        Obtain a cached Spotify Web API Bearer token using official Client Credentials
+        (SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET from .env). Returns None if not configured.
+        """
+        cid = (os.getenv("SPOTIFY_CLIENT_ID") or "").strip()
+        csec = (os.getenv("SPOTIFY_CLIENT_SECRET") or "").strip()
+        if not cid or not csec:
+            return None
+
+        now = time.time()
+        if _SPOTIFY_API_TOKEN_CACHE.get("token") and now < float(_SPOTIFY_API_TOKEN_CACHE.get("expires_at", 0)) - 60:
+            return _SPOTIFY_API_TOKEN_CACHE["token"]
+
+        try:
+            import base64
+            auth_b64 = base64.b64encode(f"{cid}:{csec}".encode("utf-8")).decode("ascii")
+            headers = {
+                "Authorization": f"Basic {auth_b64}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+            async with session.post(
+                "https://accounts.spotify.com/api/token",
+                data={"grant_type": "client_credentials"},
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    tok = data.get("access_token") or ""
+                    exp = int(data.get("expires_in") or 3600)
+                    if tok:
+                        _SPOTIFY_API_TOKEN_CACHE["token"] = tok
+                        _SPOTIFY_API_TOKEN_CACHE["expires_at"] = now + exp
+                        return tok
+                else:
+                    logger.warning(f"[Spotify] Client Credentials token error HTTP {resp.status}")
+        except Exception as e:
+            logger.warning(f"[Spotify] Client Credentials token exception: {e}")
+        return None
+
+    async def _fetch_collection_via_web_api(
+        self,
+        session: aiohttp.ClientSession,
+        kind: str,
+        item_id: str,
+        resolved_url: str,
+        max_tracks: int = MAX_COLLECTION_TRACKS,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fetch up to 1,000 tracks from a Spotify playlist or album via official Spotify Web API
+        (paginated in chunks of 100 for playlists, 50 for albums). Includes per-track HD cover URLs!
+        """
+        token = await self._get_web_api_token(session)
+        if not token:
+            return None
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "User-Agent": USER_AGENTS[0],
+            "Accept": "application/json",
+        }
+
+        try:
+            if kind == "playlist":
+                meta_url = f"https://api.spotify.com/v1/playlists/{item_id}?fields=name,owner(display_name),images,tracks(total)"
+                async with session.get(meta_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status != 200:
+                        logger.warning(f"[Spotify API] Playlist meta HTTP {r.status} for {item_id}")
+                        return None
+                    meta = await r.json()
+
+                name = (meta.get("name") or "").strip()
+                owner = ((meta.get("owner") or {}).get("display_name") or "Spotify").strip()
+                imgs = meta.get("images") or []
+                cover_url = imgs[0].get("url", "") if imgs else ""
+                total_remote = int(((meta.get("tracks") or {}).get("total")) or 0)
+                target = min(total_remote, max_tracks) if total_remote > 0 else max_tracks
+
+                tracks: List[Dict[str, Any]] = []
+                offset = 0
+                while offset < target:
+                    limit = min(100, target - offset)
+                    tr_url = (
+                        f"https://api.spotify.com/v1/playlists/{item_id}/tracks"
+                        f"?offset={offset}&limit={limit}"
+                        f"&fields=items(track(id,name,duration_ms,artists(name),album(images))),next"
+                    )
+                    async with session.get(tr_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as tr_r:
+                        if tr_r.status != 200:
+                            break
+                        tr_data = await tr_r.json()
+                    items = tr_data.get("items") or []
+                    if not items:
+                        break
+                    for it in items:
+                        tr = (it or {}).get("track")
+                        if not isinstance(tr, dict):
+                            continue
+                        t_title = (tr.get("name") or "").strip()
+                        if not t_title:
+                            continue
+                        t_id = tr.get("id") or ""
+                        artists = tr.get("artists") or []
+                        t_artist = ", ".join(a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")).strip()
+                        alb_imgs = ((tr.get("album") or {}).get("images")) or []
+                        t_cover = alb_imgs[0].get("url", "") if alb_imgs else cover_url
+                        dur_ms = tr.get("duration_ms") or 0
+                        tracks.append({
+                            "track_id": t_id,
+                            "title": t_title,
+                            "artist": t_artist or owner or "Spotify Artist",
+                            "duration": round(float(dur_ms) / 1000.0, 1) if dur_ms else 0.0,
+                            "url": f"https://open.spotify.com/track/{t_id}" if t_id else "",
+                            "cover_url": t_cover,
+                        })
+                    offset += len(items)
+                    if not tr_data.get("next") or len(tracks) >= max_tracks:
+                        break
+
+                if tracks:
+                    return {
+                        "success": True,
+                        "data": {
+                            "kind": "playlist",
+                            "id": item_id,
+                            "name": name or "Spotify Playlist",
+                            "owner": owner or "Spotify",
+                            "cover_url": cover_url,
+                            "tracks": tracks[:max_tracks],
+                            "total_remote": total_remote or len(tracks),
+                            "source_api": "web_api",
+                            "url": resolved_url,
+                        },
+                    }
+
+            elif kind == "album":
+                meta_url = f"https://api.spotify.com/v1/albums/{item_id}"
+                async with session.get(meta_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    if r.status != 200:
+                        return None
+                    meta = await r.json()
+
+                name = (meta.get("name") or "").strip()
+                alb_artists = meta.get("artists") or []
+                owner = ", ".join(a.get("name", "") for a in alb_artists if isinstance(a, dict) and a.get("name")).strip() or "Spotify"
+                imgs = meta.get("images") or []
+                cover_url = imgs[0].get("url", "") if imgs else ""
+                tr_page = meta.get("tracks") or {}
+                total_remote = int(tr_page.get("total") or 0)
+
+                tracks = []
+                def _append_album_items(items_list):
+                    for tr in items_list or []:
+                        if not isinstance(tr, dict):
+                            continue
+                        t_title = (tr.get("name") or "").strip()
+                        if not t_title:
+                            continue
+                        t_id = tr.get("id") or ""
+                        artists = tr.get("artists") or []
+                        t_artist = ", ".join(a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")).strip()
+                        dur_ms = tr.get("duration_ms") or 0
+                        tracks.append({
+                            "track_id": t_id,
+                            "title": t_title,
+                            "artist": t_artist or owner,
+                            "duration": round(float(dur_ms) / 1000.0, 1) if dur_ms else 0.0,
+                            "url": f"https://open.spotify.com/track/{t_id}" if t_id else "",
+                            "cover_url": cover_url,
+                        })
+
+                _append_album_items(tr_page.get("items"))
+                next_url = tr_page.get("next")
+                while next_url and len(tracks) < max_tracks:
+                    async with session.get(next_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as nr:
+                        if nr.status != 200:
+                            break
+                        nd = await nr.json()
+                    _append_album_items(nd.get("items"))
+                    next_url = nd.get("next")
+
+                if tracks:
+                    return {
+                        "success": True,
+                        "data": {
+                            "kind": "album",
+                            "id": item_id,
+                            "name": name or "Spotify Album",
+                            "owner": owner,
+                            "cover_url": cover_url,
+                            "tracks": tracks[:max_tracks],
+                            "total_remote": total_remote or len(tracks),
+                            "source_api": "web_api",
+                            "url": resolved_url,
+                        },
+                    }
+        except Exception as e:
+            logger.warning(f"[Spotify API] Fallback to embed after error on {kind}/{item_id}: {e}")
+        return None
+
+    async def get_collection_info(self, url: str, max_tracks: int = MAX_COLLECTION_TRACKS) -> Dict[str, Any]:
+        """
+        Extract metadata and track list for a Spotify playlist or album (up to 1,000 tracks).
+        1. Uses official Spotify Web API Client Credentials (if SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET
+           are set in .env) to paginate all tracks up to 1,000 with HD per-track cover URLs.
+        2. Falls back automatically to open.spotify.com/embed/{playlist|album}/{id} (up to 100 tracks,
+           zero API key required).
         """
         kind, item_id, resolved_url = await self.detect_url_type(url)
         if kind not in ("playlist", "album") or not item_id:
@@ -141,8 +358,14 @@ class SpotifyScraper:
         tracks: List[Dict[str, Any]] = []
 
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            session = _get_aiohttp_session()
+            # Tier 1: Official Spotify Web API (supports up to 1,000 tracks + HD covers)
+            api_res = await self._fetch_collection_via_web_api(session, kind, item_id, resolved_url, max_tracks=max_tracks)
+            if api_res and api_res.get("success"):
+                return api_res
+
+            # Tier 2: Keyless Spotify embed page (up to 100 tracks)
+            async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                     if resp.status != 200:
                         return {"success": False, "error": f"Spotify mengembalikan status HTTP {resp.status}."}
                     html_txt = await resp.text()
@@ -195,16 +418,16 @@ class SpotifyScraper:
                         })
 
                 # Fallback cover via oEmbed (especially for albums)
-                if not cover_url:
-                    try:
-                        oe_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/{kind}/{item_id}"
-                        async with session.get(oe_url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as oe_resp:
-                            if oe_resp.status == 200:
-                                oe_data = await oe_resp.json()
-                                cover_url = oe_data.get("thumbnail_url") or ""
-                                name = name or (oe_data.get("title") or "").strip()
-                    except Exception:
-                        pass
+            if not cover_url:
+                try:
+                    oe_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/{kind}/{item_id}"
+                    async with session.get(oe_url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as oe_resp:
+                        if oe_resp.status == 200:
+                            oe_data = await oe_resp.json()
+                            cover_url = oe_data.get("thumbnail_url") or ""
+                            name = name or (oe_data.get("title") or "").strip()
+                except Exception:
+                    pass
         except Exception as e:
             logger.error(f"[Spotify] Error scraping {kind} {item_id}: {e}", exc_info=True)
             return {"success": False, "error": f"Gagal mengambil {kind} Spotify: {str(e)[:120]}"}
@@ -231,8 +454,12 @@ class SpotifyScraper:
         dest_dir: Optional[str] = None,
         fallback_cover: str = "",
         index: int = 0,
+        prepped_cover_path: Optional[str] = None,
+        need_thumb: bool = True,
+        encode_sem: Optional[asyncio.Semaphore] = None,
+        http_session: Optional[aiohttp.ClientSession] = None,
     ) -> Dict[str, Any]:
-        """Download a single track entry from a Spotify playlist/album as a tagged MP3 with cover art."""
+        """Download a single track entry from a Spotify playlist/album as a tagged 320k MP3 with cover art."""
         out_dir = dest_dir or self.download_dir
         os.makedirs(out_dir, exist_ok=True)
         title = (track_meta.get("title") or "Spotify Track").strip()
@@ -240,16 +467,25 @@ class SpotifyScraper:
         track_id = track_meta.get("track_id") or f"tr_{index}_{int(time.time())}"
         duration = float(track_meta.get("duration") or 0)
 
-        cover_url = track_meta.get("cover_url") or await self.fetch_track_cover(track_id, fallback_cover=fallback_cover)
-
         safe_name = re.sub(r'[\\/*?:"<>|]', '', f"{artist} - {title}").strip()[:75] or f"spotify_{track_id}"
         dest_path = os.path.join(out_dir, f"{safe_name}.mp3")
         search_query = f"{artist} - {title}" if artist and artist != "Spotify Artist" else title
 
+        # Resolve per-track cover IN PARALLEL with yt-dlp stream resolution (when not reusing album cover)
+        cover_url_coro = None
+        cover_url = track_meta.get("cover_url") or None
+        if not prepped_cover_path and not cover_url:
+            cover_url_coro = self.fetch_track_cover(track_id, fallback_cover=fallback_cover, http_session=http_session)
+
         dl_info = await self._download_audio_stream(
             query=search_query,
             dest_path=dest_path,
-            cover_url=cover_url or None,
+            cover_url=cover_url,
+            cover_url_coro=cover_url_coro,
+            prepped_cover_path=prepped_cover_path,
+            need_thumb=need_thumb,
+            encode_sem=encode_sem,
+            http_session=http_session,
             title=title,
             artist=artist,
         )
@@ -289,9 +525,9 @@ class SpotifyScraper:
         if any(d in url for d in ["spotify.link", "spoti.fi"]):
             try:
                 headers = {"User-Agent": USER_AGENTS[0]}
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(url, headers=headers, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                        return str(resp.url)
+                session = _get_aiohttp_session()
+                async with session.get(url, headers=headers, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    return str(resp.url)
             except Exception as e:
                 logger.warning(f"Gagal resolve redirect Spotify: {e}")
         return url
@@ -318,8 +554,8 @@ class SpotifyScraper:
         release_date = ""
 
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            session = _get_aiohttp_session()
+            async with session.get(embed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                     if resp.status == 200:
                         html = await resp.text()
                         soup = BeautifulSoup(html, "html.parser")
@@ -360,12 +596,12 @@ class SpotifyScraper:
         if not title:
             try:
                 oembed_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/track/{track_id}"
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(oembed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                        if resp.status == 200:
-                            oembed_data = await resp.json()
-                            title = oembed_data.get("title", "")
-                            cover_url = cover_url or oembed_data.get("thumbnail_url", "")
+                session = _get_aiohttp_session()
+                async with session.get(oembed_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        oembed_data = await resp.json()
+                        title = oembed_data.get("title", "")
+                        cover_url = cover_url or oembed_data.get("thumbnail_url", "")
             except Exception as oe_err:
                 logger.warning(f"Error fetching Spotify oEmbed: {oe_err}")
 
@@ -402,42 +638,26 @@ class SpotifyScraper:
             cover_url=cover_url
         )
 
-    async def _resolve_audio_stream_via_ytdlp(self, search_spec: str, use_cookies: bool = False) -> Optional[Dict[str, Any]]:
-        """Resolve direct non-HLS audio stream URL & headers using single-shot yt-dlp -J."""
-        cmd = [
-            "yt-dlp",
-            search_spec,
-            "--no-playlist",
-            "--no-warnings",
-            "--skip-download",
-            "--ignore-no-formats-error",
-            "-f", "bestaudio/best",
-            "-J",
-            "--remote-components", "ejs:github",
-        ]
-        js_rt = _find_js_runtime()
-        if js_rt:
-            cmd.extend(["--js-runtimes", js_rt])
-        if use_cookies and self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0:
-            cmd.extend(["--cookies", self.cookie_file])
-
+    async def _resolve_audio_stream_via_ytdlp(
+        self,
+        search_spec: str,
+        use_cookies: bool = False,
+        http_session: Optional[aiohttp.ClientSession] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve direct non-HLS audio stream URL & headers in-process via YTEngine (Innertube + V8-cached Deno JCP)."""
+        ck = (
+            self.cookie_file
+            if (use_cookies and self.cookie_file and os.path.exists(self.cookie_file) and os.path.getsize(self.cookie_file) > 0)
+            else None
+        )
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            meta, _err = await extract_youtube_info(
+                search_spec,
+                cookie_file=ck,
+                require_audio_only=True,
+                http_session=http_session,
+                timeout=35.0,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=35)
-            if proc.returncode != 0 or not stdout:
-                return None
-            parsed = json.loads(stdout.decode("utf-8", errors="ignore"))
-            if isinstance(parsed, dict) and parsed.get("entries"):
-                entries = [e for e in parsed["entries"] if isinstance(e, dict)]
-                meta = entries[0] if entries else None
-            elif isinstance(parsed, dict):
-                meta = parsed
-            else:
-                meta = None
             if not meta:
                 return None
             fmt = YouTubeScraper._select_best_audio_stream(meta.get("formats") or [])
@@ -460,13 +680,18 @@ class SpotifyScraper:
         cover_url: Optional[str] = None,
         title: str = "",
         artist: str = "",
+        cover_url_coro=None,
+        prepped_cover_path: Optional[str] = None,
+        need_thumb: bool = True,
+        encode_sem: Optional[asyncio.Semaphore] = None,
+        http_session: Optional[aiohttp.ClientSession] = None,
     ) -> Dict[str, Any]:
         """
         Ultra-fast Spotify track downloader:
-        1. Resolve direct audio URL (Tier 1: YouTube, Tier 2: SoundCloud) via yt-dlp -J.
-        2. Download audio stream + HD cover art IN PARALLEL via persistent 16-connection aria2c!
-        3. Normalize cover via Pillow (embedded full cover + guaranteed <=320x320 Telegram thumb).
-        4. Encode to MP3 192k with ID3v2.3 metadata & album art via FFmpeg.
+        1. Resolve direct audio URL (Tier 1: YouTube via Innertube + V8-cached Deno JCP, Tier 2: SoundCloud).
+        2. Download audio stream via persistent 16-connection aria2c + HD cover via keep-alive aiohttp IN PARALLEL!
+        3. Normalize cover via Pillow (or reuse pre-prepared album cover).
+        4. Encode to MP3 320k (-compression_level 7, -c:v copy) with ID3v2.3 metadata & album art via FFmpeg.
         Returns {"ok": bool, "thumb": Optional[str], "duration": int}.
         """
         raw_cover = f"{dest_path}.raw_cover.img"
@@ -474,26 +699,34 @@ class SpotifyScraper:
         download_success = False
         resolved_dur = 0
 
-        # Kick off cover download immediately in parallel with stream URL resolution!
+        # Kick off cover lookup + download immediately in parallel with stream URL resolution!
         cover_task = None
-        if cover_url:
-            cover_task = asyncio.create_task(
-                aria2_download(cover_url, raw_cover, headers={"User-Agent": USER_AGENTS[0]}, connections=4, timeout=20)
-            )
+        if not prepped_cover_path:
+            if cover_url:
+                cover_task = asyncio.create_task(
+                    fast_http_download(cover_url, raw_cover, headers={"User-Agent": USER_AGENTS[0]}, timeout=20, session=http_session)
+                )
+            elif cover_url_coro is not None:
+                async def _resolve_and_dl_cover():
+                    u = await cover_url_coro
+                    if u:
+                        return await fast_http_download(u, raw_cover, headers={"User-Agent": USER_AGENTS[0]}, timeout=20, session=http_session)
+                    return False
+                cover_task = asyncio.create_task(_resolve_and_dl_cover())
 
         # --- Tier 1: Resolve YouTube direct audio URL & download via 16-conn aria2c ---
-        stream_info = await self._resolve_audio_stream_via_ytdlp(f"ytsearch1:{query}", use_cookies=True)
+        stream_info = await self._resolve_audio_stream_via_ytdlp(f"ytsearch1:{query}", use_cookies=True, http_session=http_session)
         if not stream_info:
             # --- Tier 2: Fallback SoundCloud direct audio URL ---
             logger.info(f"[Spotify] Falling back to SoundCloud search for: {query}")
-            stream_info = await self._resolve_audio_stream_via_ytdlp(f"scsearch1:{query}", use_cookies=False)
+            stream_info = await self._resolve_audio_stream_via_ytdlp(f"scsearch1:{query}", use_cookies=False, http_session=http_session)
 
         if stream_info and stream_info.get("url"):
             resolved_dur = int(stream_info.get("duration") or 0)
             # If Spotify/Deezer didn't provide a cover URL, grab thumbnail from resolved track
             if not cover_task and stream_info.get("thumbnail"):
                 cover_task = asyncio.create_task(
-                    aria2_download(stream_info["thumbnail"], raw_cover, headers={"User-Agent": USER_AGENTS[0]}, connections=4, timeout=20)
+                    fast_http_download(stream_info["thumbnail"], raw_cover, headers={"User-Agent": USER_AGENTS[0]}, timeout=20, session=http_session)
                 )
             temp_audio = f"{dest_path}.raw.{stream_info.get('ext') or 'webm'}"
             if os.path.exists(temp_audio):
@@ -547,14 +780,22 @@ class SpotifyScraper:
 
         # Collect cover download & normalize into crisp embedded cover + <=320x320 Telegram thumb
         full_cover, tg_thumb = None, None
-        if cover_task:
+        owns_full_cover = False
+        if prepped_cover_path and os.path.exists(prepped_cover_path):
+            full_cover = prepped_cover_path
+        elif cover_task:
             try:
                 cov_ok = await cover_task
                 if cov_ok and os.path.exists(raw_cover):
                     prefix = os.path.splitext(os.path.basename(dest_path))[0]
                     full_cover, tg_thumb = await asyncio.to_thread(
-                        prepare_audio_cover, raw_cover, self.download_dir, prefix
+                        prepare_audio_cover, raw_cover, os.path.dirname(dest_path) or self.download_dir, prefix
                     )
+                    owns_full_cover = bool(full_cover)
+                    if not need_thumb and tg_thumb and os.path.exists(tg_thumb):
+                        try: os.remove(tg_thumb)
+                        except OSError: pass
+                        tg_thumb = None
             except Exception as e:
                 logger.warning(f"[Spotify] Cover prep error: {e}")
             finally:
@@ -565,7 +806,7 @@ class SpotifyScraper:
                         pass
 
         if not download_success or not temp_audio or not os.path.exists(temp_audio):
-            if full_cover and os.path.exists(full_cover):
+            if owns_full_cover and full_cover and os.path.exists(full_cover):
                 try: os.remove(full_cover)
                 except OSError: pass
             if tg_thumb and os.path.exists(tg_thumb):
@@ -573,14 +814,14 @@ class SpotifyScraper:
                 except OSError: pass
             return {"ok": False, "thumb": None, "duration": 0}
 
-        # --- Encode to MP3 with ID3v2.3 Metadata and Embedded Cover Art ---
+        # --- Encode to MP3 320k (-compression_level 7, -c:v copy) with ID3v2.3 Metadata & Cover Art ---
         def _build_cmd(with_cover: bool) -> List[str]:
             c = ["ffmpeg", "-y", "-i", temp_audio]
             if with_cover and full_cover and os.path.exists(full_cover):
                 c.extend([
                     "-i", full_cover,
                     "-map", "0:a", "-map", "1:0",
-                    "-c:v", "mjpeg",
+                    "-c:v", "copy",
                     "-id3v2_version", "3",
                     "-metadata:s:v", "title=Album cover",
                     "-metadata:s:v", "comment=Cover (front)",
@@ -589,34 +830,46 @@ class SpotifyScraper:
                 c.extend(["-map", "0:a", "-id3v2_version", "3"])
             c.extend([
                 "-c:a", "libmp3lame",
-                "-b:a", "192k",
+                "-b:a", "320k",
+                "-compression_level", "7",
                 "-metadata", f"title={title}",
                 "-metadata", f"artist={artist}",
                 dest_path,
             ])
             return c
 
-        ok_enc = False
-        try:
+        async def _run_encode():
             proc = await asyncio.create_subprocess_exec(
                 *_build_cmd(with_cover=bool(full_cover)),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
             await proc.communicate()
-            ok_enc = (proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000)
-            if not ok_enc and full_cover:
+            ok = (proc.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000)
+            if not ok and full_cover:
                 proc2 = await asyncio.create_subprocess_exec(
                     *_build_cmd(with_cover=False),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 await proc2.communicate()
-                ok_enc = (proc2.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000)
+                ok = (proc2.returncode == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 10000)
+            return ok
+
+        ok_enc = False
+        try:
+            if encode_sem is not None:
+                async with encode_sem:
+                    ok_enc = await _run_encode()
+            else:
+                ok_enc = await _run_encode()
         except Exception as e:
             logger.error(f"[Spotify] FFmpeg error: {e}")
         finally:
-            for tmp_f in (temp_audio, full_cover):
+            cleanup_list = [temp_audio]
+            if owns_full_cover and full_cover:
+                cleanup_list.append(full_cover)
+            for tmp_f in cleanup_list:
                 if tmp_f and os.path.exists(tmp_f):
                     try:
                         os.remove(tmp_f)
@@ -629,7 +882,7 @@ class SpotifyScraper:
                 except OSError: pass
             return {"ok": False, "thumb": None, "duration": 0}
 
-        if not resolved_dur:
+        if need_thumb and not resolved_dur:
             resolved_dur = await asyncio.to_thread(_probe_audio_duration, dest_path)
 
         return {"ok": True, "thumb": tg_thumb, "duration": resolved_dur}
@@ -726,28 +979,28 @@ class SpotifyScraper:
             cover_url = ""
             duration = 0.0
 
-            # 1. Cari via Deezer API dengan ranking relevansi
+            # 1. Cari via Deezer API dengan ranking relevansi (persistent keep-alive session)
+            shared_sess = _get_aiohttp_session()
             try:
                 meta_url = f"https://api.deezer.com/search?q={clean_q}&limit=25"
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(meta_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                        if resp.status == 200:
-                            d = await resp.json()
-                            candidates = []
-                            for item in d.get("data", []):
-                                t = item.get("title") or item.get("title_short") or ""
-                                art = item.get("artist", {}).get("name") or ""
-                                s = self._score_track_match(query, t, art)
-                                if s > 0:
-                                    candidates.append((s, item.get("rank", 0), t, art, item))
-                            if candidates:
-                                candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                                top = candidates[0]
-                                title = top[2]
-                                artist = top[3]
-                                top_item = top[4]
-                                cover_url = top_item.get("album", {}).get("cover_xl") or top_item.get("album", {}).get("cover_big") or ""
-                                duration = float(top_item.get("duration", 0))
+                async with shared_sess.get(meta_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        d = await resp.json()
+                        candidates = []
+                        for item in d.get("data", []):
+                            t = item.get("title") or item.get("title_short") or ""
+                            art = item.get("artist", {}).get("name") or ""
+                            s = self._score_track_match(query, t, art)
+                            if s > 0:
+                                candidates.append((s, item.get("rank", 0), t, art, item))
+                        if candidates:
+                            candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                            top = candidates[0]
+                            title = top[2]
+                            artist = top[3]
+                            top_item = top[4]
+                            cover_url = top_item.get("album", {}).get("cover_xl") or top_item.get("album", {}).get("cover_big") or ""
+                            duration = float(top_item.get("duration", 0))
             except Exception as e:
                 logger.warning(f"[Spotify] Deezer search error: {e}")
 
@@ -755,45 +1008,34 @@ class SpotifyScraper:
             if not title:
                 try:
                     itunes_url = f"https://itunes.apple.com/search?term={clean_q}&entity=song&limit=15"
-                    async with aiohttp.ClientSession() as session:
-                        async with session.get(itunes_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                            if resp.status == 200:
-                                idat = await resp.json()
-                                i_candidates = []
-                                for item in idat.get("results", []):
-                                    t = item.get("trackName") or ""
-                                    art = item.get("artistName") or ""
-                                    s = self._score_track_match(query, t, art)
-                                    if s > 0:
-                                        i_candidates.append((s, t, art, item))
-                                if i_candidates:
-                                    i_candidates.sort(key=lambda x: x[0], reverse=True)
-                                    top = i_candidates[0]
-                                    title = top[1]
-                                    artist = top[2]
-                                    raw_cover = top[3].get("artworkUrl100") or ""
-                                    cover_url = raw_cover.replace("100x100bb.jpg", "1000x1000bb.jpg")
-                                    dur_ms = top[3].get("trackTimeMillis", 0)
-                                    duration = round(dur_ms / 1000.0, 1)
+                    async with shared_sess.get(itunes_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                        if resp.status == 200:
+                            idat = await resp.json()
+                            i_candidates = []
+                            for item in idat.get("results", []):
+                                t = item.get("trackName") or ""
+                                art = item.get("artistName") or ""
+                                s = self._score_track_match(query, t, art)
+                                if s > 0:
+                                    i_candidates.append((s, t, art, item))
+                            if i_candidates:
+                                i_candidates.sort(key=lambda x: x[0], reverse=True)
+                                top = i_candidates[0]
+                                title = top[1]
+                                artist = top[2]
+                                raw_cover = top[3].get("artworkUrl100") or ""
+                                cover_url = raw_cover.replace("100x100bb.jpg", "1000x1000bb.jpg")
+                                dur_ms = top[3].get("trackTimeMillis", 0)
+                                duration = round(dur_ms / 1000.0, 1)
                 except Exception as e:
                     logger.warning(f"[Spotify] iTunes search fallback error: {e}")
 
-            # 3. Fallback ke YouTube search metadata jika kedua API di atas tidak ada
+            # 3. Fallback ke YouTube search metadata in-process jika kedua API di atas tidak ada
             if not title:
                 try:
-                    yt_meta_args = [
-                        "yt-dlp", f"ytsearch1:{query}", "--dump-json", "--no-playlist",
-                        "--remote-components", "ejs:github"
-                    ]
-                    js_rt = _find_js_runtime()
-                    if js_rt:
-                        yt_meta_args.extend(["--js-runtimes", js_rt])
-                    if self.cookie_file and os.path.exists(self.cookie_file):
-                        yt_meta_args.extend(["--cookies", self.cookie_file])
-                    proc = await asyncio.create_subprocess_exec(*yt_meta_args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
-                    if stdout:
-                        info = json.loads(stdout.decode('utf-8', errors='ignore').strip())
+                    ck = self.cookie_file if (self.cookie_file and os.path.exists(self.cookie_file)) else None
+                    info, _ = await extract_youtube_info(f"ytsearch1:{query}", cookie_file=ck, require_audio_only=True, http_session=shared_sess, timeout=15.0)
+                    if info:
                         full_t = info.get("title", "")
                         duration = float(info.get("duration", 0))
                         cover_url = info.get("thumbnail", "")

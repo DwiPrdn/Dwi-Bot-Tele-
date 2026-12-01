@@ -6,6 +6,8 @@ import html
 import time
 import shutil
 import asyncio
+import zipfile
+import aiohttp
 from typing import Dict, Any
 from telethon import events, Button
 from telethon.tl.types import DocumentAttributeAudio
@@ -21,9 +23,10 @@ from core.config import (
     logger,
 )
 from core.db import get_yt_cookies_args
-from core.formatting import format_progress_status, progress_upload
+from core.formatting import format_progress_status, progress_upload, humanize_bytes
 from uploader import fast_telethon
-from scrapers.youtube import YouTubeScraper
+from scrapers.youtube import YouTubeScraper, prepare_audio_cover
+from scrapers.aria2_dl import aria2_download, fast_http_download
 from scrapers.soundcloud import SoundCloudScraper
 from scrapers.spotify import SpotifyScraper
 
@@ -33,7 +36,8 @@ Shazam = bootstrap.Shazam
 # Active interactive Spotify playlist / album sessions: {sid: {...}}
 SPOTIFY_PLAYLIST_SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SP_PAGE_SIZE = 10
-_SP_MAX_BATCH_ALL = 50
+_SP_MAX_BATCH_ALL = 1000
+_SP_MAX_ZIP_BYTES = 1850 * 1024 * 1024  # 1.85 GB per ZIP part (strictly under Telegram's 2 GB limit)
 
 
 def _cleanup_old_sp_sessions(max_age: int = 1800):
@@ -49,13 +53,51 @@ def _fmt_dur_mmss(sec: float) -> str:
     return f"{m}:{r:02d}"
 
 
+def _parse_track_selection(raw_text: str, total: int) -> list:
+    """
+    Parse user track selection strings into sorted unique 0-based indices.
+    Supports: '1-5', '1,2,7', '1 2 7', '1-3, 7, 10-12', '1 and 2 and 7', '1 dan 3'.
+    Returns empty list if text does not look like a valid selection.
+    """
+    if not raw_text:
+        return []
+    cleaned = raw_text.strip().lower()
+    # Normalize natural connectors ('and', 'dan', '&', '+') to commas
+    cleaned = re.sub(r'\b(?:and|dan)\b|[&+;]', ',', cleaned)
+    # Must contain only digits, ranges (- / ~ / to / sampai), commas, and spaces
+    cleaned = re.sub(r'\b(?:to|sampai|sd)\b|~', '-', cleaned)
+    if not re.fullmatch(r'[\d,\-\s]+', cleaned):
+        return []
+    indices = set()
+    for token in re.split(r'[\s,]+', cleaned):
+        token = token.strip()
+        if not token:
+            continue
+        if '-' in token:
+            parts = token.split('-')
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            a, b = int(parts[0]), int(parts[1])
+            if a > b:
+                a, b = b, a
+            for n in range(max(1, a), min(total, b) + 1):
+                indices.add(n - 1)
+        elif token.isdigit():
+            n = int(token)
+            if 1 <= n <= total:
+                indices.add(n - 1)
+    return sorted(indices)[:_SP_MAX_BATCH_ALL]
+
+
 def _build_sp_collection_view(sid: str, sess: Dict[str, Any], page: int):
     tracks = sess["tracks"]
     total = len(tracks)
     total_pages = max(1, (total + _SP_PAGE_SIZE - 1) // _SP_PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
+    sess["page"] = page
     start_i = page * _SP_PAGE_SIZE
     end_i = min(total, start_i + _SP_PAGE_SIZE)
+    selected = sess.setdefault("selected", set())
 
     kind_label = "Playlist Spotify" if sess["kind"] == "playlist" else "Album Spotify"
     lines = [
@@ -65,20 +107,43 @@ def _build_sp_collection_view(sid: str, sess: Dict[str, Any], page: int):
     ]
     for i in range(start_i, end_i):
         tr = tracks[i]
+        mark = "✅ " if i in selected else ""
         dur_s = f" <code>({_fmt_dur_mmss(tr['duration'])})</code>" if tr.get("duration") else ""
-        lines.append(f"<b>{i + 1}.</b> {html.escape(tr['title'][:48])} — <i>{html.escape(tr['artist'][:30])}</i>{dur_s}")
+        lines.append(f"{mark}<b>{i + 1}.</b> {html.escape(tr['title'][:46])} — <i>{html.escape(tr['artist'][:28])}</i>{dur_s}")
 
-    lines.append("\n<i>Pilih nomor lagu, atau download per halaman / semua:</i>")
+    if selected:
+        sel_sorted = sorted(selected)
+        sel_preview = ", ".join(f"#{x + 1}" for x in sel_sorted[:12])
+        if len(sel_sorted) > 12:
+            sel_preview += f" (+{len(sel_sorted) - 12})"
+        lines.append(f"\n☑️ <b>Terpilih ({len(sel_sorted)}):</b> <code>{sel_preview}</code>")
+    lines.append("\n<i>💡 Tap nomor untuk pilih (bisa multi-pilih), atau reply pesan ini dengan rentang:</i> <code>1-5</code> · <code>1,2,7</code> · <code>1-3, 8</code>")
 
     buttons = []
-    # Number buttons in rows of 5
+    # Toggle number buttons in rows of 5
     page_indices = list(range(start_i, end_i))
     for r_off in range(0, len(page_indices), 5):
         row = [
-            Button.inline(str(idx + 1), data=f"sppl_tr_{sid}_{idx}".encode())
+            Button.inline(
+                f"✅ {idx + 1}" if idx in selected else str(idx + 1),
+                data=f"sppl_tog_{sid}_{idx}".encode(),
+            )
             for idx in page_indices[r_off:r_off + 5]
         ]
         buttons.append(row)
+
+    # Dynamic Download Selected / Clear row when user has picked >= 1 tracks
+    if selected:
+        cnt = len(selected)
+        if cnt == 1:
+            only_num = next(iter(selected)) + 1
+            go_lbl = f"📥 Download #{only_num} (MP3 320k)"
+        else:
+            go_lbl = f"📦 ZIP Terpilih ({cnt} lagu)"
+        buttons.append([
+            Button.inline(go_lbl, data=f"sppl_go_{sid}".encode()),
+            Button.inline("🧹 Reset", data=f"sppl_clr_{sid}".encode()),
+        ])
 
     # Pagination row
     nav_row = []
@@ -89,13 +154,13 @@ def _build_sp_collection_view(sid: str, sess: Dict[str, Any], page: int):
     if nav_row:
         buttons.append(nav_row)
 
-    # Batch download row
+    # Batch download row (ZIP output for multi-track downloads)
     page_cnt = end_i - start_i
     batch_row = []
     if total_pages > 1:
-        batch_row.append(Button.inline(f"📥 Halaman Ini ({page_cnt})", data=f"sppl_page_{sid}_{page}".encode()))
+        batch_row.append(Button.inline(f"📦 ZIP Halaman ({page_cnt})", data=f"sppl_page_{sid}_{page}".encode()))
     all_cnt = min(total, _SP_MAX_BATCH_ALL)
-    all_lbl = f"📦 Semua ({all_cnt})" if total <= _SP_MAX_BATCH_ALL else f"📦 Top {all_cnt}/{total}"
+    all_lbl = f"📦 ZIP Semua ({all_cnt})" if total <= _SP_MAX_BATCH_ALL else f"📦 ZIP Top {all_cnt}/{total}"
     batch_row.append(Button.inline(all_lbl, data=f"sppl_all_{sid}".encode()))
     buttons.append(batch_row)
 
@@ -121,12 +186,15 @@ async def send_spotify_collection_menu(event, msg, uid: int, url: str, source_ta
     sess = {
         "uid": uid,
         "chat_id": msg.chat_id,
+        "msg_id": msg.id,
         "kind": data["kind"],
         "name": data["name"],
         "owner": data["owner"],
         "cover_url": data.get("cover_url") or "",
         "tracks": data["tracks"],
         "source_tag": source_tag,
+        "page": 0,
+        "selected": set(),
         "created_at": time.time(),
         "running": False,
         "cancelled": False,
@@ -135,6 +203,35 @@ async def send_spotify_collection_menu(event, msg, uid: int, url: str, source_ta
     text, buttons = _build_sp_collection_view(sid, sess, 0)
     await msg.edit(text, buttons=buttons, parse_mode='html')
     return True
+
+
+async def _download_single_collection_track(msg, sess: Dict[str, Any], tr_idx: int):
+    """Download and send a single track from a Spotify playlist/album as a playable 320k MP3."""
+    tr = sess["tracks"][tr_idx]
+    sess["running"] = True
+    tr_dir = f"{DBBOT}downloads/msc_sp_one_{sess['uid']}_{int(time.time() * 1000)}"
+    os.makedirs(tr_dir, exist_ok=True)
+    status_tr = await app.send_message(
+        msg.chat_id,
+        f"⏳ <code>Mengunduh #{tr_idx + 1}: {html.escape(tr['title'][:50])} (320k MP3)...</code>",
+        parse_mode='html',
+    )
+    try:
+        scraper = SpotifyScraper(download_dir=tr_dir, cookie_file=f"{DBBOT}cookies/cookies.txt")
+        res = await scraper.download_collection_track(
+            tr, dest_dir=tr_dir, fallback_cover=sess.get("cover_url") or "", index=tr_idx
+        )
+        if res.get("success") and res.get("data", {}).get("downloaded_files"):
+            await _send_downloaded_spotify_track(msg.chat_id, res["data"], source_tag=sess.get("source_tag", "/msc (Spotify)"))
+            await status_tr.delete()
+        else:
+            await status_tr.edit(f"❌ Gagal mengunduh `{tr['title']}`: `{res.get('error', '')[:80]}`", parse_mode='md')
+    except Exception as e:
+        logger.error(f"[Spotify Playlist Single] Error: {e}", exc_info=True)
+        await status_tr.edit(f"❌ Error mengunduh lagu: `{str(e)[:80]}`", parse_mode='md')
+    finally:
+        sess["running"] = False
+        shutil.rmtree(tr_dir, ignore_errors=True)
 
 
 async def _send_downloaded_spotify_track(chat_id: int, track_data: Dict[str, Any], source_tag: str = "/msc (Spotify)"):
@@ -170,87 +267,234 @@ async def _run_spotify_batch_download(msg, sid: str, sess: Dict[str, Any], indic
     chat_id = msg.chat_id
     uid = sess["uid"]
     total = len(indices)
+    t_start = time.monotonic()
     batch_dir = f"{DBBOT}downloads/msc_sp_batch_{uid}_{int(time.time() * 1000)}"
     os.makedirs(batch_dir, exist_ok=True)
     scraper = SpotifyScraper(download_dir=batch_dir, cookie_file=f"{DBBOT}cookies/cookies.txt")
 
-    cancel_btn = [[Button.inline("🛑 Stop Download", data=f"sppl_stop_{sid}".encode())]]
-    ok_cnt = 0
-    fail_cnt = 0
+    cancel_btn = [[Button.inline("🛑 Stop & ZIP Sekarang", data=f"sppl_stop_{sid}".encode())]]
     kind_lbl = "Playlist" if sess["kind"] == "playlist" else "Album"
 
+    # Pre-download playlist/album cover ONCE (reused for ZIP thumbnail + shared cover on Albums!)
+    zip_full_cover, zip_thumb = None, None
+    raw_pl_cover = os.path.join(batch_dir, "pl_cover.img")
+    if sess.get("cover_url"):
+        try:
+            cov_ok = await fast_http_download(sess["cover_url"], raw_pl_cover, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            if cov_ok and os.path.exists(raw_pl_cover):
+                zip_full_cover, zip_thumb = await asyncio.to_thread(prepare_audio_cover, raw_pl_cover, batch_dir, "zip_cov")
+        except Exception:
+            pass
+        finally:
+            if os.path.exists(raw_pl_cover):
+                try: os.remove(raw_pl_cover)
+                except OSError: pass
+
+    # Albums share the exact same cover art for every track -> zero redundant cover downloads!
+    shared_track_cover = zip_full_cover if (sess["kind"] == "album" and zip_full_cover) else None
+
     try:
-        # Bounded 3-track prefetch pipeline so downloads overlap cleanly while preserving track order
-        sem = asyncio.Semaphore(3)
+        # High-throughput continuous worker pool:
+        # - Up to 10 concurrent I/O workers (Innertube + persistent V8-cached Deno JCP + oEmbed + aria2c)
+        # - CPU-matched FFmpeg encode semaphore (2 slots on 2 vCPUs -> 100% encode saturation, zero thrash!)
+        num_workers = min(10, total)
+        encode_sem = asyncio.Semaphore(max(2, os.cpu_count() or 2))
+        work_q: asyncio.Queue = asyncio.Queue()
+        for pos, tr_idx in enumerate(indices):
+            work_q.put_nowait((pos, tr_idx))
 
-        async def _dl_one(pos: int, tr_idx: int):
-            async with sem:
-                if sess.get("cancelled"):
-                    return None
-                sub_dir = os.path.join(batch_dir, f"t_{pos}")
-                return await scraper.download_collection_track(
-                    sess["tracks"][tr_idx],
-                    dest_dir=sub_dir,
-                    fallback_cover=sess.get("cover_url") or "",
-                    index=tr_idx,
-                )
+        results_map: Dict[int, tuple] = {}  # pos -> (tr_num, mp3_path)
+        done_cnt = 0
+        ok_cnt = 0
+        fail_cnt = 0
+        last_title = sess["tracks"][indices[0]]["title"]
+        last_ui_edit = [0.0]
+        ui_lock = asyncio.Lock()
 
-        # Schedule in small sliding windows of 3 so cancelling stops immediately without wasting bandwidth
-        for win_start in range(0, total, 3):
-            if sess.get("cancelled"):
-                break
-            win_indices = indices[win_start:win_start + 3]
-            first_tr = sess["tracks"][win_indices[0]]
+        async def _update_ui(force: bool = False):
+            now = time.monotonic()
+            if not force and (now - last_ui_edit[0] < 1.8):
+                return
+            if ui_lock.locked() and not force:
+                return
+            async with ui_lock:
+                last_ui_edit[0] = time.monotonic()
+                elapsed = max(0.1, time.monotonic() - t_start)
+                pct = (done_cnt / max(total, 1)) * 100.0
+                bar_filled = int(round(pct / 10.0))
+                bar = "█" * bar_filled + "░" * (10 - bar_filled)
+                try:
+                    await msg.edit(
+                        f"📥 <b>Downloading {kind_lbl} (320k MP3 ZIP):</b> {html.escape(sess['name'])}\n"
+                        f"━━━━━━━━━━━━━━━━━━━━\n"
+                        f"<code>[{bar}] {done_cnt}/{total} ({pct:.0f}%)</code>  ·  ⏱ <code>{elapsed:.0f}s</code>\n"
+                        f"🎵 Terakhir: <code>{html.escape(last_title[:42])}</code>\n"
+                        f"✅ Sukses: <b>{ok_cnt}</b> | ❌ Gagal: <b>{fail_cnt}</b>",
+                        buttons=cancel_btn,
+                        parse_mode='html',
+                    )
+                except Exception:
+                    pass
+
+        await _update_ui(force=True)
+
+        connector = aiohttp.TCPConnector(limit=32, limit_per_host=16, ttl_dns_cache=300)
+        async with aiohttp.ClientSession(connector=connector) as shared_http:
+            async def _worker():
+                nonlocal done_cnt, ok_cnt, fail_cnt, last_title
+                while not sess.get("cancelled"):
+                    try:
+                        pos, tr_idx = work_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    tr_meta = sess["tracks"][tr_idx]
+                    sub_dir = os.path.join(batch_dir, f"t_{pos}")
+                    try:
+                        res = await scraper.download_collection_track(
+                            tr_meta,
+                            dest_dir=sub_dir,
+                            fallback_cover=sess.get("cover_url") or "",
+                            index=tr_idx,
+                            prepped_cover_path=shared_track_cover,
+                            need_thumb=False,
+                            encode_sem=encode_sem,
+                            http_session=shared_http,
+                        )
+                        if isinstance(res, dict) and res.get("success") and res.get("data", {}).get("downloaded_files"):
+                            mp3_path = res["data"]["downloaded_files"][0]
+                            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 4096:
+                                results_map[pos] = (tr_idx + 1, mp3_path)
+                                ok_cnt += 1
+                                last_title = tr_meta["title"]
+                            else:
+                                fail_cnt += 1
+                        else:
+                            fail_cnt += 1
+                    except Exception as we:
+                        logger.warning(f"[Spotify Batch Worker] Track #{tr_idx + 1} error: {we}")
+                        fail_cnt += 1
+                    finally:
+                        done_cnt += 1
+                        asyncio.ensure_future(_update_ui())
+
+            workers = [asyncio.create_task(_worker()) for _ in range(num_workers)]
+            await asyncio.gather(*workers, return_exceptions=True)
+
+        # Assemble ordered list of files for ZIP
+        ok_files = []
+        used_names = set()
+        for pos in sorted(results_map.keys()):
+            tr_num, mp3_path = results_map[pos]
+            base_fn = os.path.basename(mp3_path)
+            arcname = f"{tr_num:02d} - {base_fn}"
+            if arcname.lower() in used_names:
+                stem, ext = os.path.splitext(arcname)
+                arcname = f"{stem}_{pos}{ext}"
+            used_names.add(arcname.lower())
+            ok_files.append((arcname, mp3_path))
+
+        if not ok_files:
+            return await msg.edit(
+                f"❌ <b>Gagal mengunduh lagu dari {kind_lbl}:</b> {html.escape(sess['name'])}\n"
+                f"Tidak ada file audio yang berhasil diunduh.",
+                buttons=None,
+                parse_mode='html',
+            )
+
+        # Build ZIP archive(s) — auto-split into <=1.85GB parts so even 1,000-track playlists
+        # stay cleanly under Telegram's 2 GB single-file cap!
+        safe_pl = re.sub(r'[\\/*?:"<>|]', '', sess["name"]).strip()[:60] or f"Spotify_{kind_lbl}"
+        parts = []
+        cur_part = []
+        cur_bytes = 0
+        for arcname, fpath in ok_files:
+            fsize = os.path.getsize(fpath) if os.path.exists(fpath) else 0
+            if cur_part and (cur_bytes + fsize > _SP_MAX_ZIP_BYTES):
+                parts.append(cur_part)
+                cur_part = []
+                cur_bytes = 0
+            cur_part.append((arcname, fpath))
+            cur_bytes += fsize
+        if cur_part:
+            parts.append(cur_part)
+
+        total_parts = len(parts)
+        stopped_note = " (parsial)" if sess.get("cancelled") else ""
+        total_dt = time.monotonic() - t_start
+
+        for p_idx, part_files in enumerate(parts, start=1):
+            part_suffix = f" - Part {p_idx}_{total_parts}" if total_parts > 1 else ""
+            zip_path = os.path.join(batch_dir, f"{safe_pl}{part_suffix}.zip")
             try:
                 await msg.edit(
-                    f"📥 <b>Downloading {kind_lbl}:</b> {html.escape(sess['name'])}\n"
-                    f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"🎵 Progres: <b>{win_start + 1}–{min(win_start + len(win_indices), total)} / {total}</b>\n"
-                    f"⏳ Sedang mengunduh: <code>{html.escape(first_tr['title'][:45])}</code>\n"
-                    f"✅ Sukses: <b>{ok_cnt}</b> | ❌ Gagal: <b>{fail_cnt}</b>",
-                    buttons=cancel_btn,
+                    f"📦 <b>Mengemas {len(part_files)} lagu (320k MP3) ke ZIP"
+                    + (f" [{p_idx}/{total_parts}]" if total_parts > 1 else "")
+                    + f"...</b>\n🎧 {html.escape(sess['name'])}",
+                    buttons=None,
                     parse_mode='html',
                 )
             except Exception:
                 pass
 
-            tasks = [asyncio.create_task(_dl_one(win_start + k, tr_i)) for k, tr_i in enumerate(win_indices)]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            def _create_zip(z_out=zip_path, flist=part_files):
+                with zipfile.ZipFile(z_out, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for arc, fp in flist:
+                        zf.write(fp, arcname=arc)
 
-            for k, res in enumerate(results):
-                if sess.get("cancelled"):
-                    break
-                sub_dir = os.path.join(batch_dir, f"t_{win_start + k}")
+            await asyncio.to_thread(_create_zip)
+
+            # Free packed MP3s immediately so disk stays low on huge 1,000-track playlists
+            for _, fp in part_files:
                 try:
-                    if isinstance(res, dict) and res.get("success") and res.get("data", {}).get("downloaded_files"):
-                        await _send_downloaded_spotify_track(chat_id, res["data"], source_tag=sess.get("source_tag", "/msc (Spotify)"))
-                        ok_cnt += 1
-                        await asyncio.sleep(0.6)
-                    else:
-                        fail_cnt += 1
-                except Exception as send_err:
-                    logger.warning(f"[Spotify Batch] Send failed for track #{win_indices[k] + 1}: {send_err}")
-                    fail_cnt += 1
-                finally:
-                    shutil.rmtree(sub_dir, ignore_errors=True)
+                    if os.path.exists(fp):
+                        os.remove(fp)
+                except OSError:
+                    pass
 
-        stopped_note = " (dihentikan oleh pengguna)" if sess.get("cancelled") else ""
-        try:
-            await msg.edit(
-                f"✅ <b>Selesai Download {kind_lbl}{stopped_note}!</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎧 <b>{html.escape(sess['name'])}</b>\n"
-                f"✅ Terkirim: <b>{ok_cnt}/{total}</b> lagu"
-                + (f"  |  ❌ Gagal: <b>{fail_cnt}</b>" if fail_cnt else ""),
-                buttons=None,
-                parse_mode='html',
+            zip_size = os.path.getsize(zip_path)
+            upload_start = time.time()
+            if hasattr(progress_upload, "last_updates"):
+                progress_upload.last_updates.pop(getattr(msg, 'id', 0), None)
+
+            up_action = f"📤 Uploading ZIP [{p_idx}/{total_parts}]..." if total_parts > 1 else "📤 Uploading ZIP to Telegram..."
+            uploaded_zip = await fast_telethon.fast_upload(
+                app,
+                zip_path,
+                progress_callback=lambda c, t, act=up_action, st=upload_start: progress_upload(c, t, msg, st, action=act),
             )
+
+            part_label = f" [Part {p_idx}/{total_parts}]" if total_parts > 1 else ""
+            caption_zip = (
+                f"📦 <b>{kind_lbl} Spotify{stopped_note}{part_label}: {html.escape(sess['name'])}</b>\n"
+                f"👤 <b>{html.escape(sess['owner'])}</b>\n"
+                f"🎵 <b>{len(part_files)}</b> lagu di file ini (Total: <b>{len(ok_files)}/{total}</b>, MP3 320k + Cover & Tags)\n"
+                f"💾 Ukuran: <code>{humanize_bytes(zip_size)}</code>  ·  ⏱ <code>{total_dt:.1f}s</code>"
+                + (f"  |  ❌ Gagal: {fail_cnt}" if (fail_cnt and p_idx == total_parts) else "")
+                + f"\n\nDownloaded via {sess.get('source_tag', '/msc (Spotify)')} @Plendes_bot"
+            )
+
+            await app.send_file(
+                chat_id,
+                file=uploaded_zip,
+                thumb=zip_thumb if (zip_thumb and os.path.exists(zip_thumb)) else None,
+                caption=caption_zip,
+                parse_mode='html',
+                force_document=True,
+                part_size_kb=512,
+            )
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+
+        try:
+            await msg.delete()
         except Exception:
             pass
     except Exception as e:
-        logger.error(f"[Spotify Batch] Error: {e}", exc_info=True)
+        logger.error(f"[Spotify Batch ZIP] Error: {e}", exc_info=True)
         try:
-            await msg.edit(f"❌ Error saat download batch Spotify: `{str(e)[:100]}`", buttons=None, parse_mode='md')
+            await msg.edit(f"❌ Error saat membuat ZIP Spotify: `{str(e)[:100]}`", buttons=None, parse_mode='md')
         except Exception:
             pass
     finally:
@@ -976,7 +1220,7 @@ def register_music(app):
             if os.path.exists(dl_dir):
                 shutil.rmtree(dl_dir, ignore_errors=True)
 
-    @app.on(events.CallbackQuery(pattern=rb"^sppl_(pg|tr|page|all|stop|close)_([0-9]+_[0-9]+)(?:_(\d+))?$"))
+    @app.on(events.CallbackQuery(pattern=rb"^sppl_(pg|tog|tr|go|clr|page|all|stop|close)_([0-9]+_[0-9]+)(?:_(\d+))?$"))
     async def cb_spotify_playlist(event):
         action = event.pattern_match.group(1).decode()
         sid = event.pattern_match.group(2).decode()
@@ -1000,7 +1244,7 @@ def register_music(app):
 
         if action == "stop":
             sess["cancelled"] = True
-            return await event.answer("🛑 Menghentikan download batch...")
+            return await event.answer("🛑 Menghentikan download & mengemas ZIP...")
 
         if action == "pg":
             text, buttons = _build_sp_collection_view(sid, sess, arg_num)
@@ -1010,37 +1254,47 @@ def register_music(app):
         if sess.get("running"):
             return await event.answer("⏳ Masih ada download playlist yang sedang berjalan, tunggu selesai atau tekan Stop!", alert=True)
 
+        if action == "tog":
+            tracks = sess["tracks"]
+            if arg_num < 0 or arg_num >= len(tracks):
+                return await event.answer("⚠️ Nomor lagu tidak valid.", alert=True)
+            sel = sess.setdefault("selected", set())
+            if arg_num in sel:
+                sel.remove(arg_num)
+                await event.answer(f"Batal pilih #{arg_num + 1}")
+            else:
+                if len(sel) >= _SP_MAX_BATCH_ALL:
+                    return await event.answer(f"⚠️ Maksimal pilih {_SP_MAX_BATCH_ALL} lagu sekaligus.", alert=True)
+                sel.add(arg_num)
+                await event.answer(f"✅ Pilih #{arg_num + 1} ({len(sel)} terpilih)")
+            text, buttons = _build_sp_collection_view(sid, sess, sess.get("page", 0))
+            return await msg.edit(text, buttons=buttons, parse_mode='html')
+
+        if action == "clr":
+            sess["selected"] = set()
+            text, buttons = _build_sp_collection_view(sid, sess, sess.get("page", 0))
+            await event.answer("🧹 Pilihan direset.")
+            return await msg.edit(text, buttons=buttons, parse_mode='html')
+
+        if action == "go":
+            sel = sorted(sess.get("selected") or [])
+            if not sel:
+                return await event.answer("⚠️ Belum ada lagu yang dipilih.", alert=True)
+            sess["selected"] = set()
+            if len(sel) == 1:
+                tr = sess["tracks"][sel[0]]
+                await event.answer(f"📥 Mengunduh: {tr['title'][:35]}...")
+                return await _download_single_collection_track(msg, sess, sel[0])
+            await event.answer(f"📦 Mulai download {len(sel)} lagu terpilih (ZIP 320k)...")
+            return await _run_spotify_batch_download(msg, sid, sess, sel)
+
         if action == "tr":
             tracks = sess["tracks"]
             if arg_num < 0 or arg_num >= len(tracks):
                 return await event.answer("⚠️ Nomor lagu tidak valid.", alert=True)
             tr = tracks[arg_num]
             await event.answer(f"📥 Mengunduh: {tr['title'][:35]}...")
-            sess["running"] = True
-            tr_dir = f"{DBBOT}downloads/msc_sp_one_{sess['uid']}_{int(time.time() * 1000)}"
-            os.makedirs(tr_dir, exist_ok=True)
-            status_tr = await app.send_message(
-                msg.chat_id,
-                f"⏳ <code>Mengunduh #{arg_num + 1}: {html.escape(tr['title'][:50])}...</code>",
-                parse_mode='html',
-            )
-            try:
-                scraper = SpotifyScraper(download_dir=tr_dir, cookie_file=f"{DBBOT}cookies/cookies.txt")
-                res = await scraper.download_collection_track(
-                    tr, dest_dir=tr_dir, fallback_cover=sess.get("cover_url") or "", index=arg_num
-                )
-                if res.get("success") and res.get("data", {}).get("downloaded_files"):
-                    await _send_downloaded_spotify_track(msg.chat_id, res["data"], source_tag=sess.get("source_tag", "/msc (Spotify)"))
-                    await status_tr.delete()
-                else:
-                    await status_tr.edit(f"❌ Gagal mengunduh `{tr['title']}`: `{res.get('error', '')[:80]}`", parse_mode='md')
-            except Exception as e:
-                logger.error(f"[Spotify Playlist Single] Error: {e}", exc_info=True)
-                await status_tr.edit(f"❌ Error mengunduh lagu: `{str(e)[:80]}`", parse_mode='md')
-            finally:
-                sess["running"] = False
-                shutil.rmtree(tr_dir, ignore_errors=True)
-            return
+            return await _download_single_collection_track(msg, sess, arg_num)
 
         if action == "page":
             start_i = arg_num * _SP_PAGE_SIZE
@@ -1048,7 +1302,7 @@ def register_music(app):
             indices = list(range(start_i, end_i))
             if not indices:
                 return await event.answer("⚠️ Halaman kosong.", alert=True)
-            await event.answer(f"📥 Mulai download {len(indices)} lagu di halaman {arg_num + 1}...")
+            await event.answer(f"📦 Mulai download {len(indices)} lagu di halaman {arg_num + 1}...")
             return await _run_spotify_batch_download(msg, sid, sess, indices)
 
         if action == "all":
@@ -1056,3 +1310,46 @@ def register_music(app):
             indices = list(range(limit))
             await event.answer(f"📦 Mulai download {limit} lagu...")
             return await _run_spotify_batch_download(msg, sid, sess, indices)
+
+    @app.on(events.NewMessage())
+    async def handle_spotify_playlist_reply(event):
+        """Allow replying directly to a Spotify playlist/album panel with ranges like '1-5' or '1, 2, 7'."""
+        if event.out or not event.is_reply or not event.raw_text or not SPOTIFY_PLAYLIST_SESSIONS:
+            return
+        reply_id = event.reply_to_msg_id
+        if not reply_id:
+            return
+
+        matched_sid = None
+        matched_sess = None
+        for sid, sess in list(SPOTIFY_PLAYLIST_SESSIONS.items()):
+            if sess.get("chat_id") == event.chat_id and sess.get("msg_id") == reply_id:
+                matched_sid = sid
+                matched_sess = sess
+                break
+
+        if not matched_sess:
+            return
+
+        if event.sender_id != matched_sess["uid"]:
+            return
+
+        indices = _parse_track_selection(event.raw_text, len(matched_sess["tracks"]))
+        if not indices:
+            return
+
+        if matched_sess.get("running"):
+            await event.reply("⏳ Masih ada download playlist yang sedang berjalan, tunggu selesai atau tekan Stop dulu ya.")
+            raise events.StopPropagation
+
+        try:
+            menu_msg = await app.get_messages(event.chat_id, ids=reply_id)
+        except Exception:
+            menu_msg = None
+
+        if len(indices) == 1:
+            await _download_single_collection_track(menu_msg or event, matched_sess, indices[0])
+        else:
+            status_m = menu_msg if menu_msg else await event.reply(f"📦 `Menyiapkan ZIP untuk {len(indices)} lagu...`", parse_mode='md')
+            await _run_spotify_batch_download(status_m, matched_sid, matched_sess, indices)
+        raise events.StopPropagation

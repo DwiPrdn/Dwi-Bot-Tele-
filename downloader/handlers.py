@@ -93,7 +93,7 @@ _FOREIGN_COMMANDS = {
     "qr", "scan", "check", "short", "shorten", "bitly", "tinyurl", "vt",
     "virustotal", "whois", "ping", "info", "help", "start",
     # Perintah internal bot sendiri yang mengonsumsi link/teks
-    "mirror", "kang", "snatch", "qu", "quote", "aigm", "aigv", "draw",
+    "mirror", "kang", "snatch", "stwa", "tele2wa", "t2wa", "qu", "quote", "aigm", "aigv", "draw",
     "asupan", "filter", "racing", "f1", "motogp", "msc", "gemini", "ai", "gpt"
 }
 
@@ -256,8 +256,10 @@ def register_downloader(app):
 
         try:
             cache_db = load_db(DB_CACHE_DOWNLOAD)
+            keep_status_msg = False
 
             for idx, url in enumerate(valid_urls, 1):
+                keep_status_msg = False
                 file_path = f"{download_folder}/{event.id}_vid{idx}.mp4"
 
                 if "threads.net" in url or "threads.com" in url:
@@ -301,6 +303,7 @@ def register_downloader(app):
                     result = await threads_downloader.download_post(url)
 
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan Threads:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -380,6 +383,7 @@ def register_downloader(app):
                     result = await ig_downloader.download_post(url)
 
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan Instagram:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -472,6 +476,7 @@ def register_downloader(app):
                     result = await reddit_downloader.download_post(url)
 
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan Reddit:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -550,6 +555,7 @@ def register_downloader(app):
                     result = await tiktok_downloader.download_post(url)
 
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan TikTok:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -630,6 +636,7 @@ def register_downloader(app):
                     result = await twitter_downloader.download_post(url)
 
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan Twitter/X:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -763,6 +770,7 @@ def register_downloader(app):
                         )
 
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil konten YouTube:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -851,6 +859,7 @@ def register_downloader(app):
                     await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping Pinterest...`", parse_mode='md')
                     result = await pinterest_downloader.download_post(url)
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan Pinterest:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -927,6 +936,7 @@ def register_downloader(app):
                     await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping Bluesky...`", parse_mode='md')
                     result = await bluesky_downloader.download_post(url)
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan Bluesky:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -1002,6 +1012,7 @@ def register_downloader(app):
                     await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping Facebook...`", parse_mode='md')
                     result = await facebook_downloader.download_post(url)
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil postingan Facebook:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -1077,6 +1088,7 @@ def register_downloader(app):
                     await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping CapCut...`", parse_mode='md')
                     result = await capcut_downloader.download_post(url)
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil CapCut:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -1140,6 +1152,7 @@ def register_downloader(app):
                     await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping SoundCloud...`", parse_mode='md')
                     result = await soundcloud_downloader.download_post(url)
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil audio SoundCloud:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -1229,6 +1242,7 @@ def register_downloader(app):
                         continue
                     result = await spotify_downloader.download_post(sp_resolved)
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil audio Spotify:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -1323,6 +1337,7 @@ def register_downloader(app):
                     await status_msg.edit(f"⏳ `[Link {idx}/{len(valid_urls)}] Scrapping Pixiv...`", parse_mode='md')
                     result = await pixiv_downloader.download_post(url)
                     if not result.get("success"):
+                        keep_status_msg = True
                         await status_msg.edit(f"❌ **Gagal mengambil karya Pixiv:**\n`{result.get('error')}`", parse_mode='md')
                         continue
 
@@ -1558,8 +1573,9 @@ def register_downloader(app):
                 except Exception as e:
                     logger.error(f"Error ngirim: {e}", exc_info=True)
                     await event.reply(f"❌ Error saat ngirim media: {str(e)[:50]}")
-            try: await status_msg.delete()
-            except: pass
+            if not keep_status_msg:
+                try: await status_msg.delete()
+                except: pass
 
         except Exception as e:
             logger.error(f"Error downloader: {e}", exc_info=True)

@@ -194,6 +194,9 @@ COMMAND_TO_FEATURE = {
     # Downloader
     "snatch": "downloader",
     "kang": "downloader",
+    "stwa": "downloader",
+    "tele2wa": "downloader",
+    "t2wa": "downloader",
     "yt": "downloader",
     "tt": "downloader",
     "tiktok": "downloader",

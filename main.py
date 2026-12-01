@@ -54,6 +54,7 @@ from racing.handlers import register_racing
 from admins.moderation import register_moderation
 from admins.verify import register_verify, verify_timeout_loop
 from scrapers.aria2_dl import aria2_warmup
+from scrapers.yt_engine import warmup_yt_engine
 from uploader import fast_telethon
 
 
@@ -115,6 +116,7 @@ if __name__ == "__main__":
     _background_tasks = []
     for _coro in (
         aria2_warmup(),
+        warmup_yt_engine(),
         fast_telethon.warmup_upload_pool(app, connections=8),
         prayer_reminder_loop(),
         ipc_terminal_server(),

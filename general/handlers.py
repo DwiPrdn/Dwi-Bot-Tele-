@@ -438,6 +438,7 @@ def register_general_callbacks(app):
             "• <b>Auto-Downloader:</b> Tinggal kirim link sosmed langsung ke chat!\n"
             "  └ Support: TikTok (tanpa watermark), Instagram (Reels/Carousel/Story), YouTube/Shorts, X/Twitter, FB, Threads, Pinterest, Reddit, Spotify, SoundCloud, CapCut, Bluesky, Pixiv.\n"
             "• <code>/snatch [emoji]</code> - Ambil/ekstrak foto, video, GIF, atau stiker jadi Sticker Pack Telegram.\n"
+            "• <code>/stwa [link pack / reply stiker]</code> - Convert Sticker Pack Telegram (statis, video, animasi TGS) ke WhatsApp (<code>.wastickers</code> / ZIP).\n"
             "• <code>/mirror &lt;link / reply file&gt;</code> - Mirror & upload file/link ke cloud storage Gofile.\n"
             "• <code>/vidset</code> - Ganti format pengiriman video (streaming MP4 atau dokumen file)."
         )
