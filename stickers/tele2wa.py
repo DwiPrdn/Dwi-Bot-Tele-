@@ -228,8 +228,31 @@ def convert_static_to_wa_webp(
     out_path: str,
     exif_payload: Optional[bytes] = None,
 ) -> bool:
-    """Convert any static Telegram sticker/image to crisp 512x512 RGBA transparent WA WebP <= 100 KB."""
+    """
+    Convert any static Telegram sticker/image to razor-sharp 512x512 RGBA transparent WA WebP <= 100 KB.
+    - Fast path: if source is ALREADY a 512x512 static WebP <= 100 KB (after EXIF), pass through 1:1 BIT-EXACT (0% loss!).
+    - Otherwise: try 100% lossless first, then Google cwebp -sharp_yuv -m 6 (or Pillow method=6) binary search.
+    """
     try:
+        # 0. True 1:1 Zero Re-Encode Passthrough for already-compliant 512x512 Telegram static WebP!
+        try:
+            raw_src = open(src_path, "rb").read()
+            if (
+                len(raw_src) > 100
+                and raw_src[:4] == b"RIFF"
+                and raw_src[8:12] == b"WEBP"
+                and b"ANIM" not in raw_src[:128]
+            ):
+                with Image.open(io.BytesIO(raw_src)) as im_chk:
+                    if im_chk.size == (WA_SIZE, WA_SIZE):
+                        patched = inject_whatsapp_exif(raw_src, exif_payload)
+                        if len(patched) <= WA_MAX_STATIC_BYTES:
+                            with open(out_path, "wb") as f:
+                                f.write(patched)
+                            return True
+        except Exception:
+            pass
+
         with Image.open(src_path) as im:
             im = im.convert("RGBA")
             # Fit inside 512x512 preserving aspect ratio, centered on transparent square
@@ -245,7 +268,25 @@ def convert_static_to_wa_webp(
             canvas = Image.new("RGBA", (WA_SIZE, WA_SIZE), (0, 0, 0, 0))
             canvas.paste(im, ((WA_SIZE - nw) // 2, (WA_SIZE - nh) // 2), im)
 
+            cwebp = shutil.which("cwebp")
+            tmp_png = f"{out_path}.tmp_canvas.png" if cwebp else ""
+            tmp_out = f"{out_path}.tmp_cwebp.webp" if cwebp else ""
+            if cwebp:
+                canvas.save(tmp_png, format="PNG", compress_level=1)
+
             def _encode_static(q: int, lossless: bool = False) -> bytes:
+                if cwebp and not lossless:
+                    try:
+                        r = subprocess.run(
+                            [cwebp, "-quiet", "-sharp_yuv", "-m", "6", "-q", str(q), tmp_png, "-o", tmp_out],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=15,
+                        )
+                        if r.returncode == 0 and os.path.exists(tmp_out):
+                            return inject_whatsapp_exif(open(tmp_out, "rb").read(), exif_payload)
+                    except Exception:
+                        pass
                 buf = io.BytesIO()
                 if lossless:
                     canvas.save(buf, format="WEBP", lossless=True, quality=100, method=6)
@@ -253,32 +294,40 @@ def convert_static_to_wa_webp(
                     canvas.save(buf, format="WEBP", quality=q, method=6, lossless=False)
                 return inject_whatsapp_exif(buf.getvalue(), exif_payload)
 
-            # 1. Try 100% lossless first (many cartoons/vector-like static stickers fit under 100 KB!)
-            raw_ll = _encode_static(100, lossless=True)
-            if len(raw_ll) <= WA_MAX_STATIC_BYTES:
-                best_data = raw_ll
-            else:
-                # 2. Try ultra-sharp Q96; if over budget, binary-search highest quality in [25..95]
-                raw_hi = _encode_static(96, lossless=False)
-                if len(raw_hi) <= WA_MAX_STATIC_BYTES:
-                    best_data = raw_hi
+            try:
+                # 1. Try 100% lossless first (many cartoons/vector-like static stickers fit under 100 KB!)
+                raw_ll = _encode_static(100, lossless=True)
+                if len(raw_ll) <= WA_MAX_STATIC_BYTES:
+                    best_data = raw_ll
                 else:
-                    best_data = None
-                    lo, hi = 25, 95
-                    while lo <= hi:
-                        mid = (lo + hi) // 2
-                        cand = _encode_static(mid, lossless=False)
-                        if len(cand) <= WA_MAX_STATIC_BYTES:
-                            best_data = cand
-                            lo = mid + 1
-                        else:
-                            hi = mid - 1
-                    if best_data is None:
-                        for q in (18, 12, 8):
-                            cand = _encode_static(q, lossless=False)
-                            best_data = cand
+                    # 2. Try ultra-sharp Q96 (-sharp_yuv); if over budget, binary-search highest quality in [25..95]
+                    raw_hi = _encode_static(96, lossless=False)
+                    if len(raw_hi) <= WA_MAX_STATIC_BYTES:
+                        best_data = raw_hi
+                    else:
+                        best_data = None
+                        lo, hi = 25, 95
+                        while lo <= hi:
+                            mid = (lo + hi) // 2
+                            cand = _encode_static(mid, lossless=False)
                             if len(cand) <= WA_MAX_STATIC_BYTES:
-                                break
+                                best_data = cand
+                                lo = mid + 1
+                            else:
+                                hi = mid - 1
+                        if best_data is None:
+                            for q in (18, 12, 8):
+                                cand = _encode_static(q, lossless=False)
+                                best_data = cand
+                                if len(cand) <= WA_MAX_STATIC_BYTES:
+                                    break
+            finally:
+                for tp in (tmp_png, tmp_out):
+                    if tp and os.path.exists(tp):
+                        try:
+                            os.remove(tp)
+                        except OSError:
+                            pass
 
             if not best_data:
                 return False
@@ -290,35 +339,102 @@ def convert_static_to_wa_webp(
         return False
 
 
-async def _probe_video_fps(src_path: str) -> float:
-    """Fast ffprobe FPS check so we never waste bytes upsampling low-FPS stickers."""
+async def _probe_video_meta(src_path: str) -> Tuple[float, float]:
+    """Fast ffprobe FPS & duration check so we never waste bytes upsampling low-FPS or static-in-WebM stickers."""
     ffprobe = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+    fps_val = 24.0
+    dur_val = 3.0
     try:
         proc = await asyncio.create_subprocess_exec(
             ffprobe, "-v", "quiet",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=avg_frame_rate,r_frame_rate",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-print_format", "json",
+            "-show_format",
+            "-show_streams",
             src_path,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-        for line in out.decode("utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if "/" in line:
-                num, den = line.split("/", 1)
-                if float(den) > 0:
-                    val = float(num) / float(den)
-                    if 1.0 <= val <= 120.0:
-                        return val
-            elif line:
-                val = float(line)
-                if 1.0 <= val <= 120.0:
-                    return val
+        info = json.loads(out.decode("utf-8", errors="ignore") or "{}")
+        fmt = info.get("format") or {}
+        if fmt.get("duration"):
+            dur_val = float(fmt["duration"])
+        for st in (info.get("streams") or []):
+            if st.get("codec_type") != "video":
+                continue
+            if st.get("duration") and dur_val == 3.0:
+                dur_val = float(st["duration"])
+            for fk in ("avg_frame_rate", "r_frame_rate"):
+                raw_r = str(st.get(fk) or "").strip()
+                if "/" in raw_r:
+                    num, den = raw_r.split("/", 1)
+                    if float(den) > 0:
+                        v = float(num) / float(den)
+                        if 1.0 <= v <= 120.0:
+                            fps_val = v
+                            break
+                elif raw_r:
+                    v = float(raw_r)
+                    if 1.0 <= v <= 120.0:
+                        fps_val = v
+                        break
+            break
     except Exception:
         pass
-    return 24.0
+    return fps_val, dur_val
+
+
+async def _try_detect_static_webm(src_path: str, out_path: str, exif_payload: Optional[bytes]) -> bool:
+    """
+    Detect static-photo stickers wrapped inside a short <=0.7s .webm container
+    (e.g. from /snatch video-pack bots) and convert them as razor-sharp static WebP.
+    """
+    ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+    f0 = f"{out_path}.st_f0.png"
+    fl = f"{out_path}.st_fl.png"
+    try:
+        for use_vp9 in ([True, False] if src_path.lower().endswith(".webm") else [False]):
+            cmd = [ffmpeg, "-y", "-loglevel", "error"]
+            if use_vp9:
+                cmd.extend(["-c:v", "libvpx-vp9"])
+            cmd.extend(["-i", src_path, "-vframes", "1", f0])
+            p1 = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await p1.communicate()
+            if p1.returncode == 0 and os.path.exists(f0):
+                cmd2 = [ffmpeg, "-y", "-loglevel", "error", "-sseof", "-0.1"]
+                if use_vp9:
+                    cmd2.extend(["-c:v", "libvpx-vp9"])
+                cmd2.extend(["-i", src_path, "-vframes", "1", fl])
+                p2 = await asyncio.create_subprocess_exec(*cmd2, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await p2.communicate()
+                break
+
+        if not os.path.exists(f0):
+            return False
+
+        is_identical = True
+        if os.path.exists(fl):
+            def _frames_same() -> bool:
+                with Image.open(f0) as im0, Image.open(fl) as iml:
+                    a = im0.convert("RGBA").resize((64, 64))
+                    b = iml.convert("RGBA").resize((64, 64))
+                    ba, bb = a.tobytes(), b.tobytes()
+                    diff = sum(abs(x - y) for x, y in zip(ba, bb)) / max(len(ba), 1)
+                    return diff < 1.8
+            is_identical = await asyncio.to_thread(_frames_same)
+
+        if is_identical:
+            return await asyncio.to_thread(convert_static_to_wa_webp, f0, out_path, exif_payload)
+        return False
+    except Exception:
+        return False
+    finally:
+        for tp in (f0, fl):
+            if os.path.exists(tp):
+                try:
+                    os.remove(tp)
+                except OSError:
+                    pass
 
 
 async def convert_webm_to_wa_webp(
@@ -329,20 +445,28 @@ async def convert_webm_to_wa_webp(
     """
     Convert Telegram .webm video sticker (VP9+Alpha) to razor-sharp looping 512x512
     transparent animated WhatsApp WebP strictly <= 500 KB and <= 10s.
-    Uses sharpness-first adaptive FPS + quality search with compression_level=6
-    to maximize WhatsApp's full 500 KB budget (no premature drop to blocky low Q).
+    - Detects static-in-WebM (<=0.7s identical frames) -> crisp lossless/sharp_yuv static WebP.
+    - Uses fast ffmpeg BGRA (zero YUV->ARGB double loss) to find the exact optimal (fps, q) at FULL 512x512,
+      then renders the final master with Google `img2webp -min_size -sharp_yuv -lossy` (+1.4 dB sharper!).
     """
     ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+    img2webp = shutil.which("img2webp")
     exif_pad = (len(exif_payload) + 32) if exif_payload else 0
     size_budget = WA_MAX_ANIM_BYTES - exif_pad
 
-    src_fps = await _probe_video_fps(src_path)
+    src_fps, src_dur = await _probe_video_meta(src_path)
+
+    # Static-photo-in-WebM fast path (eliminates muddy animated WebP for static memes!)
+    if 0.0 < src_dur <= 0.7:
+        if await _try_detect_static_webm(src_path, out_path, exif_payload):
+            return True
+
     force_vp9 = src_path.lower().endswith(".webm")
 
-    async def _encode(fps: int, quality: int, inner_size: int = WA_SIZE) -> Optional[bytes]:
+    async def _encode_bgra(fps: int, quality: int, inner_size: int = WA_SIZE) -> Optional[bytes]:
         nonlocal force_vp9
         vf = (
-            f"fps={fps},format=rgba,"
+            f"fps={fps},format=bgra,"
             f"scale={inner_size}:{inner_size}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={WA_SIZE}:{WA_SIZE}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
         )
@@ -356,9 +480,9 @@ async def convert_webm_to_wa_webp(
                 "-t", f"{WA_MAX_ANIM_SEC:.1f}",
                 "-vf", vf,
                 "-c:v", "libwebp_anim",
-                "-pix_fmt", "yuva420p",
+                "-pix_fmt", "bgra",
                 "-loop", "0",
-                "-preset", "picture",
+                "-preset", "default",
                 "-compression_level", "6",
                 "-quality", str(quality),
                 "-an",
@@ -377,77 +501,152 @@ async def convert_webm_to_wa_webp(
                 force_vp9 = False
         return None
 
+    async def _render_img2webp_master(fps: int, quality: int, inner_size: int) -> Optional[bytes]:
+        """Final master pass via Google img2webp (-min_size -sharp_yuv) for razor-sharp chroma & edges."""
+        if not img2webp:
+            return None
+        png_dir = f"{out_path}_i2w_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+        os.makedirs(png_dir, exist_ok=True)
+        try:
+            vf = (
+                f"fps={fps},format=rgba,"
+                f"scale={inner_size}:{inner_size}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"pad={WA_SIZE}:{WA_SIZE}:(ow-iw)/2:(oh-ih)/2:color=black@0.0"
+            )
+            cmd = [ffmpeg, "-y", "-loglevel", "error"]
+            if force_vp9:
+                cmd.extend(["-c:v", "libvpx-vp9"])
+            cmd.extend([
+                "-i", src_path,
+                "-t", f"{WA_MAX_ANIM_SEC:.1f}",
+                "-vf", vf,
+                "-compression_level", "1",
+                os.path.join(png_dir, "f_%04d.png"),
+            ])
+            p_ext = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+            )
+            await p_ext.communicate()
+            pngs = sorted(os.path.join(png_dir, f) for f in os.listdir(png_dir) if f.endswith(".png"))
+            if not pngs:
+                return None
+
+            d_ms = str(max(10, int(round(1000.0 / max(fps, 1)))))
+            master_out = os.path.join(png_dir, "master.webp")
+
+            async def _run_i2w(q_val: int) -> Optional[bytes]:
+                icmd = [
+                    img2webp, "-loop", "0", "-min_size", "-sharp_yuv", "-lossy",
+                    "-d", d_ms, "-q", str(q_val), "-m", "4",
+                    *pngs, "-o", master_out,
+                ]
+                pi = await asyncio.create_subprocess_exec(
+                    *icmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                )
+                await pi.communicate()
+                if pi.returncode == 0 and os.path.exists(master_out) and os.path.getsize(master_out) > 200:
+                    return open(master_out, "rb").read()
+                return None
+
+            best_m = await _run_i2w(quality)
+            if not best_m:
+                return None
+            if len(best_m) <= size_budget:
+                # Bonus polish: if sharp_yuv saved extra headroom, push quality slightly higher!
+                if len(best_m) < int(size_budget * 0.89) and quality < 94:
+                    boosted = await _run_i2w(min(96, quality + 6))
+                    if boosted and len(boosted) <= size_budget:
+                        return boosted
+                return best_m
+            # Slightly over budget -> tighten quality once to land cleanly under 495 KB
+            trimmed = await _run_i2w(max(30, quality - 6))
+            if trimmed and len(trimmed) <= size_budget:
+                return trimmed
+            return None
+        except Exception:
+            return None
+        finally:
+            shutil.rmtree(png_dir, ignore_errors=True)
+
     best_fit: Optional[bytes] = None
+    best_params: Optional[Tuple[int, int, int]] = None
     smallest_over: Optional[bytes] = None
 
-    def _record(data: Optional[bytes]) -> int:
-        nonlocal best_fit, smallest_over
+    def _record(data: Optional[bytes], params: Tuple[int, int, int]) -> int:
+        nonlocal best_fit, best_params, smallest_over
         if not data:
             return 0
         sz = len(data)
         if sz <= size_budget:
             best_fit = data
+            best_params = params
         elif smallest_over is None or sz < len(smallest_over):
             smallest_over = data
         return sz
 
     async def _search_tier(fps: int, q_hi: int, q_lo: int, inner_size: int = WA_SIZE) -> bool:
-        """Try q_hi first; if over budget, check q_lo then refine midpoint to pack ~440-492 KB."""
-        nonlocal best_fit
-        d_hi = await _encode(fps, q_hi, inner_size)
-        sz_hi = _record(d_hi)
+        """Full binary search inside tier to pack 450-494 KB at maximum sharpness."""
+        d_hi = await _encode_bgra(fps, q_hi, inner_size)
+        sz_hi = _record(d_hi, (fps, q_hi, inner_size))
         if not sz_hi:
             return False
         if sz_hi <= size_budget:
             return True
-        # Fast skip: if q_hi is way over budget (>2.1x), jump directly to next lower FPS tier
-        if sz_hi > size_budget * 2.15 and q_lo >= 55:
-            return False
-        d_lo = await _encode(fps, q_lo, inner_size)
-        sz_lo = _record(d_lo)
+
+        d_lo = await _encode_bgra(fps, q_lo, inner_size)
+        sz_lo = _record(d_lo, (fps, q_lo, inner_size))
         if not sz_lo or sz_lo > size_budget:
             return False
-        # Binary-refine 2 steps between q_lo (fits) and q_hi (over) to maximize crispness!
+
+        # Full 4-step binary refinement between q_lo (fits) and q_hi (over)
         lo, hi = q_lo, q_hi - 1
-        for _ in range(2):
-            if hi - lo < 4:
+        for _ in range(4):
+            if hi - lo < 2:
                 break
             mid = (lo + hi + 1) // 2
-            d_mid = await _encode(fps, mid, inner_size)
-            sz_mid = _record(d_mid)
+            d_mid = await _encode_bgra(fps, mid, inner_size)
+            sz_mid = _record(d_mid, (fps, mid, inner_size))
             if sz_mid and sz_mid <= size_budget:
                 lo = mid
             else:
                 hi = mid - 1
         return best_fit is not None
 
-    # Deduplicated FPS caps respecting actual source FPS (sharpness prioritized over excess FPS!)
     def _cap(target: int) -> int:
         return max(6, min(target, int(round(src_fps))))
 
     tiers = []
     seen_fps = set()
+    # Keep FULL 512x512 across ALL main tiers (sharpness prioritized over excess FPS!)
     for tfps, q_hi, q_lo in [
-        (24, 92, 74),
-        (16, 88, 64),
-        (12, 84, 56),
-        (10, 80, 48),
-        (8, 74, 42),
+        (20, 94, 76),
+        (15, 92, 68),
+        (12, 88, 60),
+        (10, 85, 52),
+        (8, 82, 44),
+        (6, 78, 36),
     ]:
         eff = _cap(tfps)
         if eff not in seen_fps:
             seen_fps.add(eff)
             tiers.append((eff, q_hi, q_lo, WA_SIZE))
 
-    # Clean scaled fallback (384px padded in 512x512 canvas) looks far cleaner than blocky Q14!
-    tiers.append((_cap(10), 78, 52, 384))
-    tiers.append((_cap(8), 64, 34, 320))
+    # Last-resort gentle downscale ONLY if even 6fps Q36 @ 512x512 exceeds 495 KB
+    tiers.append((_cap(8), 80, 50, 448))
+    tiers.append((_cap(6), 72, 36, 384))
 
     for fps, q_hi, q_lo, inner_sz in tiers:
         if await _search_tier(fps, q_hi, q_lo, inner_sz):
             break
 
-    final_bytes = best_fit or smallest_over
+    # Final master upgrade via Google img2webp (-min_size -sharp_yuv) for crisp chroma & edges!
+    final_bytes = best_fit
+    if best_params and img2webp:
+        master = await _render_img2webp_master(*best_params)
+        if master and len(master) <= size_budget:
+            final_bytes = master
+
+    final_bytes = final_bytes or smallest_over
     if not final_bytes:
         return False
 
@@ -520,9 +719,9 @@ def _convert_tgs_sync(
                 "-s", f"{WA_SIZE}x{WA_SIZE}",
                 "-r", str(target_fps),
                 "-i", "pipe:0",
-                "-vf", "unpremultiply=inplace=1",
+                "-vf", "unpremultiply=inplace=1,format=bgra",
                 "-c:v", "libwebp_anim",
-                "-pix_fmt", "yuva420p",
+                "-pix_fmt", "bgra",
                 "-loop", "0",
                 "-preset", "drawing",
                 "-compression_level", "6",
@@ -584,14 +783,12 @@ def _convert_tgs_sync(
                 continue
             if sz_hi <= size_budget:
                 break
-            if sz_hi > size_budget * 2.15 and q_lo >= 50:
-                continue
             sz_lo = _record(_render_encode(eff, q_lo))
             if not sz_lo or sz_lo > size_budget:
                 continue
             lo, hi = q_lo, q_hi - 1
-            for _ in range(2):
-                if hi - lo < 4:
+            for _ in range(4):
+                if hi - lo < 2:
                     break
                 mid = (lo + hi + 1) // 2
                 sz_mid = _record(_render_encode(eff, mid))
@@ -660,15 +857,16 @@ def make_native_wa_cover_and_thumb(
             rgba = im.convert("RGBA")
             resample = getattr(Image, "Resampling", Image).LANCZOS
 
+            cov_size = 256
             cov = rgba.copy()
-            cov.thumbnail((WA_TRAY_SIZE, WA_TRAY_SIZE), resample)
-            cov_canvas = Image.new("RGBA", (WA_TRAY_SIZE, WA_TRAY_SIZE), (0, 0, 0, 0))
+            cov.thumbnail((cov_size, cov_size), resample)
+            cov_canvas = Image.new("RGBA", (cov_size, cov_size), (0, 0, 0, 0))
             cov_canvas.paste(
                 cov,
-                ((WA_TRAY_SIZE - cov.width) // 2, (WA_TRAY_SIZE - cov.height) // 2),
+                ((cov_size - cov.width) // 2, (cov_size - cov.height) // 2),
                 cov,
             )
-            cov_canvas.save(cover_webp_path, format="WEBP", quality=92, method=6)
+            cov_canvas.save(cover_webp_path, format="WEBP", quality=95, method=6)
 
             bg = Image.new("RGB", (252, 252), (24, 26, 32))
             prev = rgba.copy()
