@@ -458,6 +458,7 @@ OWNER_ID=1234567890 \
 | `-y`, `--yes`, `--non-interactive` | Run installation without prompting; uses env vars or existing `.env` defaults |
 | `--no-venv` | Skip creating a Python virtual environment and install into system Python |
 | `--start` | Automatically launch the bot immediately after installation finishes |
+| `--service-name <name>` | Custom systemd/OpenRC service name (auto-detects existing service conflicts on shared VPS) |
 | `-h`, `--help` | Display installer help and available options |
 
 ---

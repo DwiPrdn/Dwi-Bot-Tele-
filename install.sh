@@ -28,6 +28,7 @@ header()  { echo -e "\n${BOLD}${BLUE}=== $* ===${NC}\n"; }
 ASSUME_YES=0
 NO_VENV=0
 START_BOT_FLAG=0
+CUSTOM_SERVICE_NAME=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -43,6 +44,14 @@ while [[ $# -gt 0 ]]; do
             START_BOT_FLAG=1
             shift
             ;;
+        --service-name)
+            CUSTOM_SERVICE_NAME="${2:-}"
+            shift 2
+            ;;
+        --service-name=*)
+            CUSTOM_SERVICE_NAME="${1#*=}"
+            shift
+            ;;
         -h|--help)
             echo "Usage: ./install.sh [OPTIONS]"
             echo ""
@@ -52,6 +61,7 @@ while [[ $# -gt 0 ]]; do
             echo "  -y, --yes, --non-interactive  Run in unattended mode with defaults"
             echo "  --no-venv                     Skip virtualenv and use system Python"
             echo "  --start                       Start bot immediately after installation"
+            echo "  --service-name <name>         Custom systemd/OpenRC service name (auto-detects conflicts)"
             echo "  -h, --help                    Show this help message"
             exit 0
             ;;
@@ -654,17 +664,79 @@ EOF
     ok "Script tmux runner siap digunakan."
 }
 
+_resolve_unique_service_name() {
+    local base_name="$1"
+    local unit_dir="$2"
+    local ext="$3" # ".service" or ""
+    local run_user="$4"
+    local canon_root
+    canon_root="$(cd "$ROOT_DIR" && pwd -P)"
+
+    _is_other_unit() {
+        local f="${unit_dir}/${1}${ext}"
+        [ -f "$f" ] || return 1
+        local wd
+        wd="$(grep -E '^(WorkingDirectory|directory)=' "$f" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '"[:space:]')"
+        if [ -n "$wd" ] && [ -d "$wd" ]; then
+            wd="$(cd "$wd" 2>/dev/null && pwd -P || echo "$wd")"
+        fi
+        [ "$wd" != "$canon_root" ]
+    }
+
+    local user_slug dir_slug default_name cand n
+    user_slug="$(echo "$run_user" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')"
+    dir_slug="$(basename "$canon_root" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^-+//; s/-+$//')"
+
+    if ! _is_other_unit "$base_name"; then
+        default_name="$base_name"
+    else
+        warn "Conflict detected: '${base_name}${ext}' already belongs to another installation on this server!"
+        default_name=""
+        for cand in "${base_name}-${user_slug}" "${base_name}-${dir_slug}"; do
+            if [ -n "$cand" ] && [ "$cand" != "${base_name}-" ] && ! _is_other_unit "$cand"; then
+                default_name="$cand"
+                break
+            fi
+        done
+        if [ -z "$default_name" ]; then
+            n=2
+            while _is_other_unit "${base_name}-${user_slug}-${n}"; do
+                n=$((n + 1))
+            done
+            default_name="${base_name}-${user_slug}-${n}"
+        fi
+        info "Auto-suggested unique service name: '${default_name}'"
+    fi
+
+    local chosen="${CUSTOM_SERVICE_NAME%.service}"
+    if [ -z "$chosen" ]; then
+        chosen="$(ask "Nama service systemd/OpenRC" "$default_name")"
+        chosen="${chosen%.service}"
+    fi
+    if [[ ! "$chosen" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        err "Nama service tidak valid: '$chosen'"
+        exit 1
+    fi
+    if _is_other_unit "$chosen"; then
+        err "Service '${chosen}${ext}' sudah dipakai instalasi lain! Jalankan ulang dengan --service-name ${default_name}"
+        exit 1
+    fi
+    RESOLVED_SERVICE_NAME="$chosen"
+}
+
 create_systemd_service() {
-    local service_file="/etc/systemd/system/telegram-bot.service"
-    local run_user
+    local run_user svc_name service_file
     run_user="$(id -un)"
+    _resolve_unique_service_name "telegram-bot" "/etc/systemd/system" ".service" "$run_user"
+    svc_name="$RESOLVED_SERVICE_NAME"
+    service_file="/etc/systemd/system/${svc_name}.service"
 
     info "Menyiapkan file systemd service di $service_file ..."
 
     # Perhatikan: stdin dialirkan dari tail -f /dev/null agar prompt_toolkit tidak langsung exit EOF
     cat <<EOF | run_as_root tee "$service_file" >/dev/null
 [Unit]
-Description=Telegram Multifunction Bot
+Description=Telegram Multifunction Bot (${svc_name})
 After=network.target network-online.target
 Wants=network-online.target
 
@@ -684,32 +756,34 @@ WantedBy=multi-user.target
 EOF
 
     run_as_root systemctl daemon-reload
-    ok "Systemd service 'telegram-bot.service' berhasil dibuat."
+    ok "Systemd service '${svc_name}.service' berhasil dibuat."
 
     START_NOW=$(ask "Aktifkan dan jalankan service sekarang? (y/n)" "y")
     if [[ "$START_NOW" =~ ^[Yy]$ ]]; then
-        run_as_root systemctl enable --now telegram-bot
-        ok "Service telegram-bot telah berjalan via systemd."
+        run_as_root systemctl enable --now "${svc_name}"
+        ok "Service ${svc_name} telah berjalan via systemd."
         echo "Perintah kontrol:"
-        echo "  sudo systemctl status telegram-bot"
-        echo "  sudo journalctl -u telegram-bot -f"
-        echo "  sudo systemctl restart telegram-bot"
-        echo "  sudo systemctl stop telegram-bot"
+        echo "  sudo systemctl status ${svc_name}"
+        echo "  sudo journalctl -u ${svc_name} -f"
+        echo "  sudo systemctl restart ${svc_name}"
+        echo "  sudo systemctl stop ${svc_name}"
     fi
 }
 
 create_openrc_service() {
-    local init_file="/etc/init.d/telegram-bot"
-    local run_user
+    local run_user svc_name init_file
     run_user="$(id -un)"
+    _resolve_unique_service_name "telegram-bot" "/etc/init.d" "" "$run_user"
+    svc_name="$RESOLVED_SERVICE_NAME"
+    init_file="/etc/init.d/${svc_name}"
 
     info "Menyiapkan OpenRC service di $init_file ..."
 
     cat <<EOF | run_as_root tee "$init_file" >/dev/null
 #!/sbin/openrc-run
 
-name="telegram-bot"
-description="Telegram Multifunction Bot"
+name="${svc_name}"
+description="Telegram Multifunction Bot (${svc_name})"
 directory="${ROOT_DIR}"
 command="/bin/sh"
 command_args="-c 'export PATH=\"${ROOT_DIR}/venv/bin:\$PATH\"; tail -f /dev/null | ${PYTHON_EXEC} ${ROOT_DIR}/main.py'"
@@ -724,13 +798,13 @@ depend() {
 EOF
 
     run_as_root chmod +x "$init_file"
-    ok "OpenRC service 'telegram-bot' berhasil dibuat."
+    ok "OpenRC service '${svc_name}' berhasil dibuat."
 
     START_NOW=$(ask "Tambahkan ke runlevel default dan jalankan sekarang? (y/n)" "y")
     if [[ "$START_NOW" =~ ^[Yy]$ ]]; then
-        run_as_root rc-update add telegram-bot default
-        run_as_root rc-service telegram-bot start
-        ok "Service telegram-bot telah berjalan via OpenRC."
+        run_as_root rc-update add "${svc_name}" default
+        run_as_root rc-service "${svc_name}" start
+        ok "Service ${svc_name} telah berjalan via OpenRC."
     fi
 }
 
