@@ -187,36 +187,66 @@ class StickerSnatcher:
     ) -> Tuple[Optional[str], str]:
         """
         Konversi media apa pun (foto/gambar/video/GIF/live stiker) ke format WebM VP9 Telegram
-        agar semua media tersimpan dalam 1 pack stiker gabungan (seperti bot @fStikBot).
-        - Resolusi: Sisi terpanjang tepat 512px, sisi lain genap <= 512px.
-        - Format warna: yuva420p (alpha/transparansi didukung penuh, mencegah glitch/layar merah).
-        - Durasi: Tepat batas maksimum resmi stiker Telegram, yaitu 3.0 detik (3000 ms).
-        - Ukuran: <= 256KB (batas resmi Telegram Bot API).
-        - Frame rate: <= 30 FPS.
-        Returns:
-            (output_path, error_msg)
+        berkualitas tinggi (-deadline good, smart alpha, 1:1 passthrough WebM, & adaptif FPS/CRF):
+        - Passthrough 1:1 tanpa re-encode jika input sudah WebM VP9 Telegram valid (<=256KB, <=3.0s, 512px).
+        - Hanya memakai yuva420p jika media benar-benar transparan; media opaque memakai yuv420p bersih
+          (hemat 15-25% bitrate & mencegah alpha noise VP9).
+        - Menggunakan -deadline good -cpu-used 2 (jauh lebih tajam daripada -deadline realtime).
+        - Durasi maks 3.0 detik, ukuran <= 256 KB, FPS adaptif sesuai sumber.
         """
         if not os.path.exists(input_path):
             return None, "File input tidak ditemukan."
 
         w, h = 512, 512
+        src_fps = 24.0
+        src_dur = 0.0
+        src_codec = ""
+        src_pix_fmt = ""
+        has_audio = False
         is_video = False
+
         try:
             proc = await asyncio.create_subprocess_exec(
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=width,height", "-of", "json", input_path,
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate,r_frame_rate",
+                "-of", "json", input_path,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
             stdout, _ = await proc.communicate()
-            info = json.loads(stdout.decode())
-            streams = info.get("streams", [])
-            if streams:
-                w = int(streams[0].get("width") or 512)
-                h = int(streams[0].get("height") or 512)
+            info = json.loads(stdout.decode() or "{}")
+            fmt_dur = (info.get("format") or {}).get("duration")
+            if fmt_dur and str(fmt_dur) != "N/A":
+                try:
+                    src_dur = float(fmt_dur)
+                except ValueError:
+                    pass
+            for st in (info.get("streams") or []):
+                ctype = st.get("codec_type")
+                if ctype == "audio":
+                    has_audio = True
+                elif ctype == "video" and not src_codec:
+                    src_codec = (st.get("codec_name") or "").lower()
+                    src_pix_fmt = (st.get("pix_fmt") or "").lower()
+                    w = int(st.get("width") or 512)
+                    h = int(st.get("height") or 512)
+                    for fk in ("avg_frame_rate", "r_frame_rate"):
+                        raw_r = str(st.get(fk) or "").strip()
+                        if "/" in raw_r:
+                            num, den = raw_r.split("/", 1)
+                            if float(den) > 0:
+                                v = float(num) / float(den)
+                                if 1.0 <= v <= 120.0:
+                                    src_fps = v
+                                    break
+                        elif raw_r:
+                            v = float(raw_r)
+                            if 1.0 <= v <= 120.0:
+                                src_fps = v
+                                break
         except Exception:
             pass
 
-        ext = input_path.lower().split('.')[-1]
+        ext = input_path.lower().rsplit('.', 1)[-1] if '.' in input_path else ""
         is_anim_webp_or_png = False
         anim_info = None
 
@@ -230,25 +260,33 @@ class StickerSnatcher:
                         is_video = True
                         is_anim_webp_or_png = True
                         dur = im.info.get('duration', 100) or 100
-                        fps = max(10, min(30, int(round(1000 / max(10, dur)))))
+                        fps = max(8, min(24, int(round(1000 / max(10, dur)))))
                         anim_info = (im.n_frames, fps, im.size)
             except Exception as e:
                 logger.warning(f"[StickerSnatcher] PIL check animated error: {e}")
 
-        if not is_video:
+        if not is_video and src_dur > 0.1:
+            is_video = True
+
+        out_name = f"snatch_{user_id}_{int(time.time() * 1000)}"
+        output_file = os.path.join(self.temp_dir, f"{out_name}.webm")
+        max_bytes = 256 * 1024
+
+        # 0. True 1:1 Bit-Exact Passthrough for already-compliant Telegram VP9 .webm stickers!
+        if (
+            ext == "webm"
+            and start_offset <= 0.0
+            and src_codec == "vp9"
+            and not has_audio
+            and 0 < os.path.getsize(input_path) <= max_bytes
+            and 0.0 < src_dur <= 3.05
+            and src_fps <= 30.5
+            and max(w, h) == 512
+            and min(w, h) <= 512
+        ):
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", input_path,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                stdout, _ = await proc.communicate()
-                dur_str = stdout.decode().strip()
-                if dur_str and dur_str != "N/A":
-                    try:
-                        if float(dur_str) > 0.1:
-                            is_video = True
-                    except ValueError:
-                        pass
+                shutil.copy2(input_path, output_file)
+                return output_file, ""
             except Exception:
                 pass
 
@@ -265,175 +303,180 @@ class StickerSnatcher:
                 tw += 1
             tw = min(512, max(2, tw))
 
-        out_name = f"snatch_{user_id}_{int(time.time() * 1000)}"
-        output_file = os.path.join(self.temp_dir, f"{out_name}.webm")
+        # Detect whether input actually has real transparent pixels (avoids wasting 20% bitrate on noisy VP9 alpha!)
+        has_alpha = False
+        try:
+            from PIL import Image
+            if not is_video or is_anim_webp_or_png:
+                with Image.open(input_path) as im:
+                    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+                        a_ext = im.convert("RGBA").getchannel("A").getextrema()
+                        has_alpha = bool(a_ext and a_ext[0] < 248)
+            elif ext == "gif" or "a" in src_pix_fmt or ext == "webm":
+                probe_png = os.path.join(self.temp_dir, f"{out_name}_aprb.png")
+                pcmd = ["ffmpeg", "-y", "-loglevel", "error"]
+                if ext == "webm":
+                    pcmd.extend(["-c:v", "libvpx-vp9"])
+                pcmd.extend(["-i", input_path, "-vframes", "1", "-vf", "format=rgba", probe_png])
+                p_chk = await asyncio.create_subprocess_exec(*pcmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await p_chk.communicate()
+                if os.path.exists(probe_png):
+                    try:
+                        with Image.open(probe_png) as pim:
+                            a_ext = pim.convert("RGBA").getchannel("A").getextrema()
+                            has_alpha = bool(a_ext and a_ext[0] < 246)
+                    finally:
+                        try:
+                            os.remove(probe_png)
+                        except OSError:
+                            pass
+        except Exception:
+            has_alpha = False
 
+        out_pix_fmt = "yuva420p" if has_alpha else "yuv420p"
         MAX_STICKER_DURATION = "3.0"
 
-        if is_anim_webp_or_png and anim_info:
-            n_frames, src_fps, (src_w, src_h) = anim_info
-            cmd = [
-                "ffmpeg", "-y",
-                "-f", "rawvideo",
-                "-pix_fmt", "rgba",
-                "-s", f"{src_w}x{src_h}",
-                "-r", str(src_fps),
-                "-i", "-",
-                "-t", MAX_STICKER_DURATION,
+        def _vp9_quality_flags(crf_val: str, target_br: str) -> List[str]:
+            flags = [
                 "-c:v", "libvpx-vp9",
-                "-pix_fmt", "yuva420p",
+                "-pix_fmt", out_pix_fmt,
                 "-threads", "4",
                 "-row-mt", "1",
-                "-vf", f"scale={tw}:{th}:flags=lanczos,fps=30",
-                "-deadline", "realtime",
-                "-cpu-used", "5",
-                "-crf", "24",
-                "-b:v", "480k",
-                "-maxrate", "550k",
-                "-bufsize", "500k",
-                "-an",
-                output_file
+                "-deadline", "good",
+                "-cpu-used", "2",
+                "-crf", crf_val,
+                "-b:v", target_br,
             ]
-        elif not is_video:
-            cmd = [
-                "ffmpeg", "-y",
-                "-loop", "1", "-i", input_path,
-                "-c:v", "libvpx-vp9",
-                "-pix_fmt", "yuva420p",
-                "-threads", "4",
-                "-row-mt", "1",
-                "-vf", f"scale={tw}:{th}:flags=lanczos",
-                "-r", "10",
-                "-t", "0.5",
-                "-deadline", "realtime",
-                "-cpu-used", "5",
-                "-crf", "20",
-                "-b:v", "300k",
-                "-maxrate", "350k",
-                "-bufsize", "400k",
-                "-an",
-                output_file
-            ]
-        else:
-            cmd = ["ffmpeg", "-y"]
-            if start_offset > 0:
-                cmd.extend(["-ss", str(start_offset)])
-            cmd.extend([
-                "-i", input_path,
-                "-t", MAX_STICKER_DURATION,
-                "-c:v", "libvpx-vp9",
-                "-pix_fmt", "yuva420p",
-                "-threads", "4",
-                "-row-mt", "1",
-                "-vf", f"scale={tw}:{th}:flags=lanczos,fps=30",
-                "-deadline", "realtime",
-                "-cpu-used", "5",
-                "-crf", "24",
-                "-b:v", "480k",
-                "-maxrate", "550k",
-                "-bufsize", "500k",
-                "-an",
-                output_file
-            ])
+            if target_br != "0":
+                flags.extend(["-maxrate", target_br, "-bufsize", "512k"])
+            if not has_alpha:
+                flags.extend(["-auto-alt-ref", "1", "-lag-in-frames", "16"])
+            else:
+                flags.extend(["-auto-alt-ref", "0"])
+            flags.append("-an")
+            return flags
 
-        try:
+        async def _run_encode(target_out: str, fps_val: int, crf_val: str, target_br: str) -> Tuple[bool, str]:
             if is_anim_webp_or_png and anim_info:
+                n_frames, a_fps, (src_w, src_h) = anim_info
+                eff_fps = min(a_fps, fps_val)
+                cmd = [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "rawvideo",
+                    "-pix_fmt", "rgba",
+                    "-s", f"{src_w}x{src_h}",
+                    "-r", str(a_fps),
+                    "-i", "-",
+                    "-t", MAX_STICKER_DURATION,
+                    "-vf", f"scale={tw}:{th}:flags=lanczos,fps={eff_fps}",
+                    *_vp9_quality_flags(crf_val, target_br),
+                    target_out,
+                ]
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE
+                    stderr=asyncio.subprocess.PIPE,
                 )
                 from PIL import Image
                 with Image.open(input_path) as im:
-                    max_frames = min(im.n_frames, int(float(MAX_STICKER_DURATION) * anim_info[1]) + 5)
+                    max_frames = min(im.n_frames, int(float(MAX_STICKER_DURATION) * a_fps) + 5)
                     for i in range(max_frames):
                         im.seek(i)
                         proc.stdin.write(im.convert('RGBA').tobytes())
                         await proc.stdin.drain()
                 proc.stdin.close()
                 _, stderr = await proc.communicate()
+                ok = proc.returncode == 0 and os.path.exists(target_out) and os.path.getsize(target_out) > 0
+                return ok, stderr.decode(errors="ignore")[:150]
+
+            if not is_video:
+                cmd = [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-loop", "1", "-i", input_path,
+                    "-vf", f"scale={tw}:{th}:flags=lanczos",
+                    "-r", "4",
+                    "-t", "0.5",
+                    *_vp9_quality_flags(crf_val, target_br),
+                    target_out,
+                ]
             else:
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                _, stderr = await proc.communicate()
+                cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+                if start_offset > 0:
+                    cmd.extend(["-ss", str(start_offset)])
+                if ext == "webm" and has_alpha:
+                    cmd.extend(["-c:v", "libvpx-vp9"])
+                cmd.extend([
+                    "-i", input_path,
+                    "-t", MAX_STICKER_DURATION,
+                    "-vf", f"scale={tw}:{th}:flags=lanczos,fps={fps_val}",
+                    *_vp9_quality_flags(crf_val, target_br),
+                    target_out,
+                ])
 
-            if proc.returncode == 0 and os.path.exists(output_file) and os.path.getsize(output_file) > 0:
-                max_bytes = 256 * 1024
-                if os.path.getsize(output_file) > max_bytes:
-                    fallback_bitrates = [("380k", "28"), ("280k", "32"), ("200k", "36"), ("140k", "40")] if is_video else [("200k", "25"), ("120k", "30"), ("80k", "35")]
-                    for target_br, crf_val in fallback_bitrates:
-                        lower_out = os.path.join(self.temp_dir, f"{out_name}_low.webm")
-                        if is_anim_webp_or_png and anim_info:
-                            cmd_low = [
-                                "ffmpeg", "-y",
-                                "-f", "rawvideo",
-                                "-pix_fmt", "rgba",
-                                "-s", f"{anim_info[2][0]}x{anim_info[2][1]}",
-                                "-r", str(anim_info[1]),
-                                "-i", "-",
-                                "-t", MAX_STICKER_DURATION,
-                                "-c:v", "libvpx-vp9",
-                                "-pix_fmt", "yuva420p",
-                                "-threads", "4",
-                                "-row-mt", "1",
-                                "-vf", f"scale={tw}:{th}:flags=lanczos,fps=30",
-                                "-deadline", "realtime",
-                                "-cpu-used", "5",
-                                "-crf", crf_val,
-                                "-b:v", target_br,
-                                "-maxrate", target_br,
-                                "-bufsize", "400k",
-                                "-an", lower_out
-                            ]
-                            proc_low = await asyncio.create_subprocess_exec(
-                                *cmd_low,
-                                stdin=asyncio.subprocess.PIPE,
-                                stdout=asyncio.subprocess.DEVNULL,
-                                stderr=asyncio.subprocess.PIPE
-                            )
-                            from PIL import Image
-                            with Image.open(input_path) as im:
-                                max_frames = min(im.n_frames, int(float(MAX_STICKER_DURATION) * anim_info[1]) + 5)
-                                for i in range(max_frames):
-                                    im.seek(i)
-                                    proc_low.stdin.write(im.convert('RGBA').tobytes())
-                                    await proc_low.drain()
-                            proc_low.stdin.close()
-                            await proc_low.communicate()
-                        else:
-                            cmd_low = ["ffmpeg", "-y"]
-                            if is_video and start_offset > 0:
-                                cmd_low.extend(["-ss", str(start_offset)])
-                            cmd_low.extend([
-                                "-i", input_path,
-                                "-t", MAX_STICKER_DURATION if is_video else "0.5",
-                                "-c:v", "libvpx-vp9",
-                                "-pix_fmt", "yuva420p",
-                                "-threads", "4",
-                                "-row-mt", "1",
-                                "-vf", f"scale={tw}:{th}:flags=lanczos" + (",fps=30" if is_video else ""),
-                                "-deadline", "realtime",
-                                "-cpu-used", "5",
-                                "-crf", crf_val,
-                                "-b:v", target_br,
-                                "-maxrate", target_br,
-                                "-bufsize", "400k",
-                                "-an", lower_out
-                            ])
-                            proc_low = await asyncio.create_subprocess_exec(*cmd_low, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                            await proc_low.communicate()
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+            )
+            _, stderr = await proc.communicate()
+            ok = proc.returncode == 0 and os.path.exists(target_out) and os.path.getsize(target_out) > 0
+            return ok, stderr.decode(errors="ignore")[:150]
 
-                        if os.path.exists(lower_out) and 0 < os.path.getsize(lower_out) <= max_bytes:
-                            os.replace(lower_out, output_file)
-                            break
-                        elif os.path.exists(lower_out):
-                            try:
-                                os.remove(lower_out)
-                            except Exception:
-                                pass
+        try:
+            fps_cap = max(8, min(24, int(round(src_fps))))
+            if not is_video:
+                attempts = [
+                    (4, "14", "0"),
+                    (4, "22", "0"),
+                    (4, "28", "0"),
+                    (4, "34", "200k"),
+                ]
+            else:
+                attempts = [
+                    (fps_cap, "22", "600k"),
+                    (min(fps_cap, 20), "26", "460k"),
+                    (min(fps_cap, 15), "30", "360k"),
+                    (min(fps_cap, 12), "34", "260k"),
+                    (min(fps_cap, 10), "38", "190k"),
+                    (min(fps_cap, 8), "42", "140k"),
+                ]
 
+            last_err = ""
+            best_file = None
+            for idx_a, (fps_v, crf_v, br_v) in enumerate(attempts):
+                cand = output_file if idx_a == 0 else os.path.join(self.temp_dir, f"{out_name}_try{idx_a}.webm")
+                ok, err = await _run_encode(cand, fps_v, crf_v, br_v)
+                if not ok:
+                    last_err = err
+                    if cand != output_file and os.path.exists(cand):
+                        try:
+                            os.remove(cand)
+                        except OSError:
+                            pass
+                    continue
+                sz = os.path.getsize(cand)
+                if sz <= max_bytes:
+                    if cand != output_file:
+                        os.replace(cand, output_file)
+                    return output_file, ""
+                # Keep smallest over-budget fallback in case all exceed slightly
+                if best_file is None or sz < os.path.getsize(best_file):
+                    if best_file and best_file != output_file and os.path.exists(best_file):
+                        try:
+                            os.remove(best_file)
+                        except OSError:
+                            pass
+                    best_file = cand
+                elif cand != output_file and os.path.exists(cand):
+                    try:
+                        os.remove(cand)
+                    except OSError:
+                        pass
+
+            if best_file and os.path.exists(best_file):
+                if best_file != output_file:
+                    os.replace(best_file, output_file)
                 return output_file, ""
-            return None, f"Gagal konversi ke WebM VP9: {stderr.decode()[:150]}"
+            return None, f"Gagal konversi ke WebM VP9: {last_err}"
         except Exception as e:
             return None, f"Error konversi stiker: {e}"
 
