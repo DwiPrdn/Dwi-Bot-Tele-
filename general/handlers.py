@@ -112,9 +112,10 @@ def register_general_utility(app):
             pass
         await asyncio.sleep(0.5)
 
-        script_path = os.path.abspath(__file__)
-        os.chdir(os.path.dirname(script_path))
-        os.execv(sys.executable, [sys.executable, script_path] + sys.argv[1:])
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        main_script = os.path.join(root_dir, "main.py")
+        os.chdir(root_dir)
+        os.execv(sys.executable, [sys.executable, main_script] + sys.argv[1:])
     @app.on(events.NewMessage(pattern=cmd_pat("(changelog|changelogs|whatsnew)")))
     async def cmd_changelog(event):
         if not os.path.exists(CHANGELOG_FILE):

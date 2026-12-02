@@ -143,20 +143,35 @@ async def _generate_flux_image(prompt: str) -> Optional[Tuple[bytes, str]]:
         except Exception as e:
             logger.warning(f"[cmd_draw] {label} ({base}) failed: {e}")
 
-    # 2. Fallback: Pollinations (downloaded & validated as real image)
-    try:
-        encoded = urllib.parse.quote(prompt)
-        seed = random.randint(1, 999999)
-        url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&nologo=true&seed={seed}"
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35), headers=headers) as session:
-            async with session.get(url) as resp:
-                ct = (resp.headers.get("Content-Type") or "").lower()
-                if resp.status == 200 and ct.startswith("image/"):
-                    raw = await resp.read()
-                    if len(raw) > 5000:
-                        return raw, "Pollinations"
-    except Exception as e:
-        logger.warning(f"[cmd_draw] Pollinations fallback error: {e}")
+    # 2. Fallback: Pollinations (browser UA + multi-model fallback + PIL validation)
+    import io
+    from PIL import Image
+    poll_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    encoded = urllib.parse.quote(prompt[:400])
+    poll_variants = [
+        (f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=1024&height=1024&nologo=true&seed={random.randint(1, 999999)}", "Pollinations FLUX"),
+        (f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&nologo=true&seed={random.randint(1, 999999)}", "Pollinations"),
+        (f"https://image.pollinations.ai/prompt/{encoded}?model=turbo&width=768&height=768&nologo=true&seed={random.randint(1, 999999)}", "Pollinations Turbo"),
+    ]
+    for url, p_label in poll_variants:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35), headers=poll_headers) as session:
+                async with session.get(url) as resp:
+                    ct = (resp.headers.get("Content-Type") or "").lower()
+                    if resp.status == 200 and ct.startswith("image/"):
+                        raw = await resp.read()
+                        if len(raw) > 5000:
+                            try:
+                                with Image.open(io.BytesIO(raw)) as _chk:
+                                    _chk.verify()
+                                return raw, p_label
+                            except Exception:
+                                continue
+        except Exception as e:
+            logger.warning(f"[cmd_draw] {p_label} fallback error: {e}")
 
     return None
 
