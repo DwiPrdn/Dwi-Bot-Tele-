@@ -45,11 +45,19 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --service-name)
-            CUSTOM_SERVICE_NAME="${2:-}"
+            if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+                err "--service-name membutuhkan argumen nama service."
+                exit 1
+            fi
+            CUSTOM_SERVICE_NAME="$2"
             shift 2
             ;;
         --service-name=*)
             CUSTOM_SERVICE_NAME="${1#*=}"
+            if [[ -z "$CUSTOM_SERVICE_NAME" ]]; then
+                err "--service-name= tidak boleh kosong."
+                exit 1
+            fi
             shift
             ;;
         -h|--help)
@@ -672,15 +680,81 @@ _resolve_unique_service_name() {
     local canon_root
     canon_root="$(cd "$ROOT_DIR" && pwd -P)"
 
-    _is_other_unit() {
-        local f="${unit_dir}/${1}${ext}"
-        [ -f "$f" ] || return 1
-        local wd
+    _strip_service_ext() {
+        local n="$1"
+        while [[ "$n" == *.service ]]; do
+            n="${n%.service}"
+        done
+        echo "$n"
+    }
+
+    _is_same_unit() {
+        local f="$1"
+        [ -f "$f" ] && [ ! -L "$f" ] || return 1
+        [ "$(dirname "$f")" = "$unit_dir" ] || return 1
+        local wd exec_line unit_user
         wd="$(grep -E '^(WorkingDirectory|directory)=' "$f" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '"[:space:]')"
         if [ -n "$wd" ] && [ -d "$wd" ]; then
             wd="$(cd "$wd" 2>/dev/null && pwd -P || echo "$wd")"
         fi
-        [ "$wd" != "$canon_root" ]
+        [ -n "$wd" ] && [ "$wd" = "$canon_root" ] || return 1
+
+        exec_line="$(grep -E '^(ExecStart|command_args)=' "$f" 2>/dev/null | head -n 1 | cut -d= -f2- || true)"
+        [[ "$exec_line" == *"$canon_root"* ]] || return 1
+
+        unit_user="$(grep -E '^(User|command_user)=' "$f" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '"[:space:]' || true)"
+        if [ -n "$unit_user" ] && [ "$unit_user" != "$run_user" ]; then
+            return 1
+        fi
+        return 0
+    }
+
+    _is_other_unit() {
+        local name="$1"
+        local target_file="${unit_dir}/${name}${ext}"
+        local lower_target dir f base
+        lower_target="$(echo "${name}${ext}" | tr '[:upper:]' '[:lower:]')"
+
+        if [ -e "$target_file" ] || [ -L "$target_file" ]; then
+            if ! _is_same_unit "$target_file"; then
+                return 0
+            fi
+        fi
+
+        local search_dirs=("$unit_dir")
+        if [ "$ext" = ".service" ]; then
+            search_dirs+=(
+                "/etc/systemd/system"
+                "/run/systemd/system"
+                "/usr/local/lib/systemd/system"
+                "/usr/lib/systemd/system"
+                "/lib/systemd/system"
+            )
+        fi
+
+        for dir in "${search_dirs[@]}"; do
+            [ -d "$dir" ] || continue
+            while IFS= read -r base; do
+                [ -n "$base" ] || continue
+                f="${dir}/${base}"
+                if [ "$f" = "$target_file" ] && _is_same_unit "$f"; then
+                    continue
+                fi
+                return 0
+            done < <(ls -A "$dir" 2>/dev/null | grep -ixF "${name}${ext}" || true)
+        done
+
+        if [ "$ext" = ".service" ] && command -v systemctl >/dev/null 2>&1; then
+            local load_state
+            load_state="$(systemctl show -p LoadState --value "${name}.service" 2>/dev/null || true)"
+            if [ -n "$load_state" ] && [ "$load_state" != "not-found" ]; then
+                if ! _is_same_unit "$target_file"; then
+                    return 0
+                fi
+            fi
+        fi
+
+        return 1
     }
 
     local user_slug dir_slug default_name cand n
@@ -690,7 +764,7 @@ _resolve_unique_service_name() {
     if ! _is_other_unit "$base_name"; then
         default_name="$base_name"
     else
-        warn "Conflict detected: '${base_name}${ext}' already belongs to another installation on this server!"
+        warn "Conflict detected: '${base_name}${ext}' already belongs to another service on this server!"
         default_name=""
         for cand in "${base_name}-${user_slug}" "${base_name}-${dir_slug}"; do
             if [ -n "$cand" ] && [ "$cand" != "${base_name}-" ] && ! _is_other_unit "$cand"; then
@@ -708,17 +782,19 @@ _resolve_unique_service_name() {
         info "Auto-suggested unique service name: '${default_name}'"
     fi
 
-    local chosen="${CUSTOM_SERVICE_NAME%.service}"
+    local chosen
+    chosen="$(_strip_service_ext "$CUSTOM_SERVICE_NAME")"
     if [ -z "$chosen" ]; then
         chosen="$(ask "Nama service systemd/OpenRC" "$default_name")"
-        chosen="${chosen%.service}"
+        chosen="$(_strip_service_ext "$chosen")"
     fi
-    if [[ ! "$chosen" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-        err "Nama service tidak valid: '$chosen'"
+    if [[ ! "$chosen" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]] || [[ "$chosen" == *".."* ]]; then
+        err "Nama service tidak valid: '$chosen' (harus diawali huruf/angka, maks 64 karakter, tanpa '..')"
         exit 1
     fi
     if _is_other_unit "$chosen"; then
-        err "Service '${chosen}${ext}' sudah dipakai instalasi lain! Jalankan ulang dengan --service-name ${default_name}"
+        err "Protected: Service '${chosen}${ext}' sudah dipakai oleh service/instalasi lain di server ini!"
+        err "Menimpa service lain diblokir. Gunakan nama unik, misal: --service-name ${default_name}"
         exit 1
     fi
     RESOLVED_SERVICE_NAME="$chosen"
